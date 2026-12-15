@@ -1,0 +1,211 @@
+name: Sync & Build Telegram-Player APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: 同步官方上游 twobirdsfly/Hentai-Park main 分支（rebase）
+        type: boolean
+        default: true
+      version_override:
+        description: 指定发布版本号（如 0.17.2，留空则自动递增）
+        type: string
+        default: ''
+      release_notes_zh:
+        description: 自定义中文更新说明（单行）
+        type: string
+        default: '同步官方最新更新，保留自用 Telegram 风格播放器。'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git & optional upstream sync
+        run: |
+          git config user.name "${GITHUB_ACTOR}"
+          git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
+          BRANCH="${GITHUB_REF_NAME}"
+          echo "BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          if [ "${{ inputs.sync_upstream }}" = "true" ]; then
+            git fetch https://github.com/twobirdsfly/Hentai-Park.git main:refs/remotes/upstream/main
+            if ! git merge-base --is-ancestor upstream/main HEAD; then
+              if ! git rebase upstream/main; then
+                git rebase --abort || true
+                echo "::error::同步官方上游发生代码冲突，请在本地执行 git rebase upstream/main 解决后再触发。"
+                exit 1
+              fi
+              git push --force-with-lease origin "HEAD:$BRANCH"
+            fi
+          fi
+
+      - name: Resolve version & bump pubspec if needed
+        id: meta
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { execSync } from 'node:child_process';
+          import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+
+          const pubspecPath = 'pubspec.yaml';
+          let pubspec = readFileSync(pubspecPath, 'utf8');
+          const match = pubspec.match(/^version:\s*([^+\s]+)\+(\d+)\s*$/m);
+          if (!match) throw new Error('Unable to parse version from pubspec.yaml');
+
+          let version = match[1];
+          let build = Number(match[2]);
+          const override = (process.env.VERSION_OVERRIDE || '').trim().replace(/^v/, '');
+
+          const tagExists = (v) => {
+            const out = execSync(`git ls-remote --tags origin "refs/tags/v${v}"`, { encoding: 'utf8' }).trim();
+            return out.length > 0;
+          };
+
+          let changed = false;
+          if (override) {
+            if (!/^\d+\.\d+\.\d+$/.test(override)) {
+              throw new Error(`Invalid version_override: ${override}`);
+            }
+            if (tagExists(override)) {
+              throw new Error(`Tag v${override} already exists on origin`);
+            }
+            if (override !== version) {
+              version = override;
+              build += 1;
+              changed = true;
+            }
+          } else {
+            while (tagExists(version)) {
+              const parts = version.split('.').map(Number);
+              parts[2] += 1;
+              version = parts.join('.');
+              build += 1;
+              changed = true;
+            }
+          }
+
+          if (changed) {
+            pubspec = pubspec.replace(/^version:\s*[^\r\n]+/m, `version: ${version}+${build}`);
+            writeFileSync(pubspecPath, pubspec, 'utf8');
+            execSync('git add pubspec.yaml', { stdio: 'inherit' });
+            execSync(`git commit -m "chore(release): bump version to v${version}+${build}"`, { stdio: 'inherit' });
+            execSync(`git push --force-with-lease origin "HEAD:${process.env.BRANCH}"`, { stdio: 'inherit' });
+          }
+
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\nbuild_number=${build}\n`);
+          console.log(`Resolved release version: v${version} (build ${build})`);
+          NODE
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/web/.nvmrc
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Configure Android signing keystore
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::缺少 ANDROID_KEYSTORE_* Secrets，请先在仓库 Settings -> Secrets and variables -> Actions 中配置。"
+            exit 1
+          fi
+          mkdir -p android/app
+          printf '%s' "$KEYSTORE" | tr -d '\r\n' | base64 --decode > android/app/release.jks
+          node --input-type=module <<'NODE'
+          import { writeFileSync } from 'node:fs';
+          const esc = s => s.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+          writeFileSync('android/key.properties', [
+            ['storeFile', 'release.jks'],
+            ['storePassword', process.env.STORE_PASSWORD],
+            ['keyAlias', process.env.KEY_ALIAS],
+            ['keyPassword', process.env.KEY_PASSWORD],
+          ].map(([k, v]) => `${k}=${esc(v)}`).join('\n'));
+          NODE
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Install Rust, Android SDK/NDK & pnpm dependencies
+        run: |
+          rustup target add aarch64-linux-android
+          sdk="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)"
+          yes | "$sdk" --licenses >/dev/null || true
+          "$sdk" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          npm install --global pnpm@10.33.2
+          pnpm --dir clients/web install --frozen-lockfile
+
+      - name: Build signed arm64-v8a Release APK
+        run: |
+          gradle -p clients/android :app:assembleRelease -PparkAbis=arm64-v8a --max-workers=2 --no-daemon
+
+      - name: Verify APK signature & prepare release assets
+        id: pkg
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+        run: |
+          mkdir -p test/release
+          RAW_APK="$(find clients/android/app/build/outputs/apk/release -name '*.apk' | head -1)"
+          if [ -z "$RAW_APK" ]; then
+            echo "::error::Release APK not found"
+            exit 1
+          fi
+          OUT_NAME="HentaiPark-${VERSION}-${BUILD_NUMBER}-android-arm64-v8a.apk"
+          OUT_PATH="test/release/$OUT_NAME"
+          cp "$RAW_APK" "$OUT_PATH"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$OUT_PATH"
+          (cd test/release && sha256sum "$OUT_NAME" > "${OUT_NAME}.sha256")
+          echo "apk_path=$OUT_PATH" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${OUT_PATH}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          NOTES_ZH: ${{ inputs.release_notes_zh }}
+          APK_PATH: ${{ steps.pkg.outputs.apk_path }}
+          SHA_PATH: ${{ steps.pkg.outputs.sha_path }}
+        run: |
+          NOTES_FILE="test/release/notes.md"
+          cat > "$NOTES_FILE" <<EOF
+          ## 中文
+
+          ### 新功能
+          - ${NOTES_ZH}
+
+          ## English
+
+          ### New
+          - Synced with upstream and kept custom Telegram-style video player.
+          EOF
+          gh release create "v${VERSION}" "$APK_PATH" "$SHA_PATH" \
+            --title "HentaiPark v${VERSION}" \
+            --notes-file "$NOTES_FILE" \
+            --target "${BRANCH}"
+
+      - name: Clean signing material
+        if: always()
+        run: |
+          rm -f android/key.properties android/app/release.jks
