@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use std::{fs, io::Write};
 
 const LATEST: &str = "https://api.github.com/repos/staysky25/Hentai-Park/releases/latest";
+const LATEST_MANIFEST: &str =
+    "https://github.com/staysky25/Hentai-Park/releases/latest/download/release-latest.json";
 #[derive(Object)]
 pub struct AppRelease {
     release: Release,
@@ -46,6 +48,34 @@ impl SourceService {
             .sessions
             .partition("_updates", Purpose::Repository)
             .map_err(net)?;
+        let manifest_domains = [
+            "github.com".into(),
+            "release-assets.githubusercontent.com".into(),
+            "objects.githubusercontent.com".into(),
+        ];
+        match self.routes.runtime.block_on(self.routes.transport.execute(
+            &session,
+            &manifest_domains,
+            request(Url::parse(LATEST_MANIFEST).unwrap(), true),
+            4 * 1024 * 1024,
+            Duration::from_secs(15),
+            &call.cancelled,
+        )) {
+            Ok(response) if response.status.as_u16() == 200 => {
+                if let Ok(doc) = serde_json::from_slice::<Value>(&response.body) {
+                    if let Ok(release) = Release::parse(&doc, &current) {
+                        return Ok(release.map(|release| {
+                            Arc::new(AppRelease {
+                                release,
+                                host: self.routes.clone(),
+                            })
+                        }));
+                    }
+                }
+            }
+            Err(park_net::Error::Cancelled) => return Err(SourceFailure::Cancelled),
+            _ => {}
+        }
         let mut req = request(Url::parse(LATEST).unwrap(), false);
         req.headers
             .insert("accept", "application/vnd.github+json".parse().unwrap());

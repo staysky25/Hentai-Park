@@ -165,6 +165,7 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          NOTES_ZH: ${{ inputs.release_notes_zh }}
         run: |
           mkdir -p test/release
           RAW_APK="$(find clients/android/app/build/outputs/apk/release -name '*.apk' | head -1)"
@@ -177,32 +178,67 @@ jobs:
           cp "$RAW_APK" "$OUT_PATH"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$OUT_PATH"
           (cd test/release && sha256sum "$OUT_NAME" > "${OUT_NAME}.sha256")
+          python3 - <<'PY'
+          import hashlib, json, os
+
+          version = os.environ["VERSION"]
+          build_number = os.environ["BUILD_NUMBER"]
+          notes_zh = os.environ.get("NOTES_ZH", "").strip()
+          out_name = f"HentaiPark-{version}-{build_number}-android-arm64-v8a.apk"
+          out_path = f"test/release/{out_name}"
+          tag = f"v{version}"
+          repo_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com") + "/" + os.environ["GITHUB_REPOSITORY"]
+
+          notes = (
+              "## 中文\n\n"
+              "### 新功能\n"
+              f"- {notes_zh}\n\n"
+              "## English\n\n"
+              "### New\n"
+              "- Synced with upstream and kept custom Telegram-style video player.\n"
+          )
+          with open("test/release/notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+
+          with open(out_path, "rb") as f:
+              apk_sha = hashlib.sha256(f.read()).hexdigest()
+          apk_size = os.path.getsize(out_path)
+
+          manifest = {
+              "tag_name": tag,
+              "html_url": f"{repo_url}/releases/tag/{tag}",
+              "draft": False,
+              "prerelease": False,
+              "body": notes.strip(),
+              "assets": [
+                  {
+                      "name": out_name,
+                      "size": apk_size,
+                      "digest": f"sha256:{apk_sha}",
+                      "browser_download_url": f"{repo_url}/releases/download/{tag}/{out_name}",
+                  }
+              ],
+          }
+          with open("test/release/release-latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          PY
           echo "apk_path=$OUT_PATH" >> "$GITHUB_OUTPUT"
           echo "sha_path=${OUT_PATH}.sha256" >> "$GITHUB_OUTPUT"
+          echo "manifest_path=test/release/release-latest.json" >> "$GITHUB_OUTPUT"
+          echo "notes_path=test/release/notes.md" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.meta.outputs.version }}
-          NOTES_ZH: ${{ inputs.release_notes_zh }}
           APK_PATH: ${{ steps.pkg.outputs.apk_path }}
           SHA_PATH: ${{ steps.pkg.outputs.sha_path }}
+          MANIFEST_PATH: ${{ steps.pkg.outputs.manifest_path }}
+          NOTES_PATH: ${{ steps.pkg.outputs.notes_path }}
         run: |
-          NOTES_FILE="test/release/notes.md"
-          cat > "$NOTES_FILE" <<EOF
-          ## 中文
-
-          ### 新功能
-          - ${NOTES_ZH}
-
-          ## English
-
-          ### New
-          - Synced with upstream and kept custom Telegram-style video player.
-          EOF
-          gh release create "v${VERSION}" "$APK_PATH" "$SHA_PATH" \
+          gh release create "v${VERSION}" "$APK_PATH" "$SHA_PATH" "$MANIFEST_PATH" \
             --title "HentaiPark v${VERSION}" \
-            --notes-file "$NOTES_FILE" \
+            --notes-file "$NOTES_PATH" \
             --target "${BRANCH}"
 
       - name: Clean signing material
