@@ -13,10 +13,13 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.material3.*
@@ -32,7 +35,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.ui.AspectRatioFrameLayout
 import java.io.File
 import java.security.KeyStore
 import java.util.UUID
@@ -1461,8 +1466,17 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         }
     }
     var saveError by remember { mutableStateOf(false) }
-    var menu by rememberSaveable { mutableStateOf<String?>(null) }
-    var previewSeconds by remember { mutableStateOf<Long?>(null) }
+    var activeSheet by rememberSaveable { mutableStateOf<String?>(null) }
+    var playbackSpeed by rememberSaveable { mutableFloatStateOf(1f) }
+    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var controlsLocked by remember { mutableStateOf(false) }
+    var seekRipple by remember { mutableStateOf<SeekRippleState?>(null) }
+    var speedRamp by remember { mutableStateOf<SpeedRampState?>(null) }
+    var hudState by remember { mutableStateOf<PlayerHudState?>(null) }
+    var dismissProgress by remember { mutableFloatStateOf(0f) }
+    var videoWidth by remember { mutableIntStateOf(16) }
+    var videoHeight by remember { mutableIntStateOf(9) }
+    var pipPlaying by remember { mutableStateOf(false) }
     var webPosition by rememberSaveable { mutableStateOf<Double?>(null) }
     var webPaused by rememberSaveable { mutableStateOf(true) }
     val audio=remember(context) { context.getSystemService(android.media.AudioManager::class.java) }
@@ -1486,13 +1500,15 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         context.contentResolver.registerContentObserver(android.provider.Settings.System.CONTENT_URI,true,observer)
         onDispose { context.contentResolver.unregisterContentObserver(observer) }
     }
+    val pipHost = LocalPipHost.current
+    val inPip = pipHost?.inPictureInPicture == true
     val fullscreen = displayMode != VideoDisplay.Inline
-    var controlsVisible by remember { mutableStateOf(false) }
+    var controlsVisible by remember { mutableStateOf(true) }
     val activity = LocalContext.current.activity()
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
     val multiWindow = remember(activity, configuration) { activity?.isInMultiWindowMode == true }
-    DisposableEffect(activity, displayMode, multiWindow) {
-        if (!fullscreen || activity == null) return@DisposableEffect onDispose {}
+    DisposableEffect(activity, displayMode, multiWindow, inPip) {
+        if (!fullscreen || inPip || activity == null) return@DisposableEffect onDispose {}
         val window = activity.window
         val bars = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
         val portrait = displayMode == VideoDisplay.Portrait
@@ -1527,7 +1543,13 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         val pending = save()
         scope.launch { if (pending?.await() != false) action() }
     }
-    androidx.activity.compose.BackHandler { if (fullscreen) changeDisplay(VideoDisplay.Inline) else leave(back) }
+    androidx.activity.compose.BackHandler {
+        when {
+            controlsLocked -> controlsVisible = true
+            fullscreen -> changeDisplay(VideoDisplay.Inline)
+            else -> leave(back)
+        }
+    }
     DisposableEffect(player, lifecycle) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
@@ -1545,7 +1567,16 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     }
                 }
             }
-            override fun onIsPlayingChanged(isPlaying: Boolean) { if (!isPlaying) save() }
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                pipPlaying = isPlaying
+                if (!isPlaying) save()
+            }
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoWidth = (videoSize.width * videoSize.pixelWidthHeightRatio).toInt().coerceAtLeast(1)
+                    videoHeight = videoSize.height
+                }
+            }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) save()
             }
@@ -1648,6 +1679,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                 playingRoute = route
                 player.setMediaItem(MediaItem.fromUri(uri), resume)
             }
+            player.setPlaybackSpeed(playbackSpeed)
             player.prepare()
             player.playWhenReady = wantedPlay && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             awaitCancellation()
@@ -1666,15 +1698,40 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
             request.close()
         }
     }
+    DisposableEffect(pipHost, web, error, pipPlaying, ready, videoWidth, videoHeight) {
+        if (pipHost != null && web == null && error == null) {
+            pipHost.updateSession(
+                active = true,
+                playing = pipPlaying || player.playWhenReady,
+                seekable = player.isCurrentMediaItemSeekable && !player.isCurrentMediaItemLive,
+                aspectWidth = videoWidth,
+                aspectHeight = videoHeight,
+                onTogglePlay = {
+                    if (player.playWhenReady) player.pause() else player.play()
+                },
+                onSeekBy = { deltaMs ->
+                    if (player.isCurrentMediaItemSeekable) {
+                        val duration = player.duration.coerceAtLeast(0L)
+                        player.seekTo((player.currentPosition + deltaMs).coerceIn(0L, duration))
+                        save()
+                    }
+                },
+            )
+        } else {
+            pipHost?.clearSession()
+        }
+        onDispose { pipHost?.clearSession() }
+    }
     var translation by rememberSaveable { mutableStateOf(PageTranslation.Default) }
-    val playerBounds = when (displayMode) {
-        VideoDisplay.Inline -> Modifier.fillMaxSize().systemBarsPadding()
-        VideoDisplay.Portrait -> Modifier.fillMaxSize().navigationBarsPadding()
-        VideoDisplay.Landscape -> Modifier.fillMaxSize()
+    val playerBounds = when {
+        inPip -> Modifier.fillMaxSize()
+        displayMode == VideoDisplay.Inline -> Modifier.fillMaxSize().systemBarsPadding()
+        displayMode == VideoDisplay.Portrait -> Modifier.fillMaxSize().navigationBarsPadding()
+        else -> Modifier.fillMaxSize()
     }
     Column(playerBounds) {
         val webTarget = web
-        if (!fullscreen && webTarget != null) Row(
+        if (!inPip && !fullscreen && webTarget != null) Row(
             Modifier.fillMaxWidth().heightIn(min = 56.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
         ) {
@@ -1691,7 +1748,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                 webPaused = true
                 attempt++
             }) { Icon(painterResource(R.drawable.refresh_action), prefs.tr("刷新")) }
-        } else if (!fullscreen) Row(Modifier.fillMaxWidth().heightIn(min = 56.dp),
+        } else if (!inPip && !fullscreen) Row(Modifier.fillMaxWidth().heightIn(min = 56.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             ParkBackButton(prefs) { leave(back) }
             ParkBarTitle(chapter.title)
@@ -1726,30 +1783,144 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                 }
             }
         } else if (error == null) {
-            Box(Modifier.fillMaxWidth().weight(1f)) {
-                AndroidView(factory = { VideoStage(it, player, ::streamVolume, ::changeVolume, ::mute, { expanded ->
+            val latestDisplayMode by rememberUpdatedState(displayMode)
+            val latestChangeDisplay by rememberUpdatedState(changeDisplay)
+            val latestBack by rememberUpdatedState(back)
+            fun toggleFullscreenAuto() {
+                if (latestDisplayMode != VideoDisplay.Inline) {
+                    controlsLocked = false
+                    latestChangeDisplay(VideoDisplay.Inline)
+                } else {
                     val size = player.videoSize
-                    changeDisplay(when {
-                        !expanded -> VideoDisplay.Inline
-                        size.width > 0 && size.width * size.pixelWidthHeightRatio < size.height -> VideoDisplay.Portrait
-                        else -> VideoDisplay.Landscape
-                    })
-                }, { controlsVisible = it }) { ms -> previewSeconds = ms?.div(1000L) } },
-                    update = { it.updateFullscreen(fullscreen) }, onRelease = { it.detach() }, modifier = Modifier.fillMaxSize())
-                if (controlsVisible) {
-                    val landscape = displayMode == VideoDisplay.Landscape
-                    FilledTonalButton(
-                        onClick = { changeDisplay(if (landscape) VideoDisplay.Portrait else VideoDisplay.Landscape) },
-                        modifier = Modifier.align(androidx.compose.ui.Alignment.TopEnd).displayCutoutPadding().padding(8.dp)
-                    ) { Text(prefs.tr(if (landscape) "竖屏展开" else "横屏播放")) }
-                    if (fullscreen && queue != null) TextButton(onClick = queue.open,
-                        modifier = Modifier.align(androidx.compose.ui.Alignment.TopStart).displayCutoutPadding().padding(8.dp)) {
-                        Text(queue.label)
-                    }
+                    latestChangeDisplay(
+                        if (size.width > 0 && size.width * size.pixelWidthHeightRatio < size.height) VideoDisplay.Portrait
+                        else VideoDisplay.Landscape,
+                    )
                 }
-                previewSeconds?.let { seconds ->
-                    Text("%d:%02d".format(seconds / 60, seconds % 60),
-                        Modifier.align(androidx.compose.ui.Alignment.Center), style = MaterialTheme.typography.titleLarge)
+            }
+            val stageCallbacks = remember {
+                object : VideoStageCallbacks {
+                    override fun onSingleTap() { controlsVisible = !controlsVisible }
+                    override fun onSeekRipple(state: SeekRippleState?) { seekRipple = state }
+                    override fun onSpeedRamp(state: SpeedRampState?) { speedRamp = state }
+                    override fun onHud(state: PlayerHudState?) { hudState = state }
+                    override fun onDismissProgress(progress: Float) { dismissProgress = progress }
+                    override fun onDismissCommit() {
+                        if (latestDisplayMode != VideoDisplay.Inline) {
+                            controlsLocked = false
+                            latestChangeDisplay(VideoDisplay.Inline)
+                        } else {
+                            leave(latestBack)
+                        }
+                    }
+                    override fun onResizeModeChanged(resizeMode: Int) { setResizeMode(resizeMode) }
+                    override fun onToggleFullscreen() { toggleFullscreenAuto() }
+                    override fun onExitFullscreen() {
+                        if (latestDisplayMode != VideoDisplay.Inline) {
+                            controlsLocked = false
+                            latestChangeDisplay(VideoDisplay.Inline)
+                        }
+                    }
+                    override fun onSeekCommit() { save() }
+                    private fun setResizeMode(mode: Int) { resizeMode = mode }
+                }
+            }
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(Color.Black)
+                    .graphicsLayer {
+                        val scale = 1f - dismissProgress * 0.12f
+                        scaleX = scale
+                        scaleY = scale
+                        translationY = dismissProgress * 120f
+                    },
+            ) {
+                AndroidView(
+                    factory = {
+                        VideoStage(it, player, ::streamVolume, ::changeVolume, ::mute, stageCallbacks)
+                    },
+                    update = {
+                        it.callbacks = stageCallbacks
+                        it.gesturesLocked = controlsLocked
+                        it.updateResizeMode(resizeMode)
+                    },
+                    onRelease = { it.detach() },
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (!inPip) {
+                    TelegramPlayerOverlay(
+                        player = player,
+                        prefs = prefs,
+                        title = chapter.title,
+                        fullscreen = fullscreen,
+                        portraitFullscreen = displayMode == VideoDisplay.Portrait,
+                        controlsVisible = controlsVisible,
+                        locked = controlsLocked,
+                        playbackSpeed = playbackSpeed,
+                        resizeMode = resizeMode,
+                        muted = volume <= 0f,
+                        activeSheet = activeSheet,
+                        canPip = pipHost?.canEnterPip == true,
+                        options = options,
+                        selectedLine = line,
+                        chapters = work.chapters,
+                        currentChapterId = chapter.id,
+                        queuePrevious = queue?.previous?.let { prev -> { leave(prev) } },
+                        queueNext = queue?.next?.let { next -> { leave(next) } },
+                        queueLabel = queue?.label,
+                        onOpenQueue = queue?.open,
+                        onBack = {
+                            if (fullscreen) {
+                                controlsLocked = false
+                                changeDisplay(VideoDisplay.Inline)
+                            } else {
+                                leave(back)
+                            }
+                        },
+                        onControlsVisibilityChange = { controlsVisible = it },
+                        onLockedChange = { controlsLocked = it },
+                        onPlaybackSpeedChange = { speed ->
+                            playbackSpeed = speed
+                            player.setPlaybackSpeed(speed)
+                        },
+                        onToggleResizeMode = {
+                            resizeMode = if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
+                                AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            } else {
+                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            }
+                        },
+                        onToggleMute = ::mute,
+                        onTogglePortraitLandscape = {
+                            changeDisplay(if (displayMode == VideoDisplay.Landscape) VideoDisplay.Portrait else VideoDisplay.Landscape)
+                        },
+                        onToggleFullscreen = ::toggleFullscreenAuto,
+                        onEnterPip = { pipHost?.enterPip() },
+                        onSelectLine = { index ->
+                            if (index != line) {
+                                error = null
+                                needsConfirmation = false
+                                requestedPage = null
+                                if (ready) resume = player.currentPosition
+                                wantedPlay = player.playWhenReady
+                                save()
+                                ready = false
+                                player.stop()
+                                line = index
+                            }
+                        },
+                        onSelectChapter = { targetId ->
+                            if (targetId != chapter.id) leave { select(targetId) }
+                        },
+                        onActiveSheetChange = { activeSheet = it },
+                        onScrubHud = { scrub -> hudState = scrub },
+                        onSeekCommitted = { save() },
+                        seekRipple = seekRipple,
+                        speedRamp = speedRamp,
+                        hudState = hudState,
+                    )
                 }
             }
         } else {
@@ -1779,49 +1950,28 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     playback = page)
             }
         }
-        if (queue?.saveFailed == true) Text(prefs.tr("保存失败"))
-        if (saveError) TextButton(onClick = { save() }) { Text(prefs.tr("保存失败，请重试")) }
-        if (!fullscreen) Row(Modifier.horizontalScroll(rememberScrollState())) {
+        if (!inPip && queue?.saveFailed == true) Text(prefs.tr("保存失败"))
+        if (!inPip && saveError) TextButton(onClick = { save() }) { Text(prefs.tr("保存失败，请重试")) }
+        if (!inPip && !fullscreen && webTarget != null) Row(Modifier.horizontalScroll(rememberScrollState())) {
             queue?.previous?.let { TextButton(onClick = { leave(it) }) { Text(prefs.tr("上一集")) } }
             queue?.next?.let { TextButton(onClick = { leave(it) }) { Text(prefs.tr("下一集")) } }
             if (work.chapters.size > 1) Box {
-                TextButton(onClick = { menu = "episodes" }) { Text(prefs.tr("选集")) }
-                DropdownMenu(menu == "episodes", { menu = null }) {
+                TextButton(onClick = { activeSheet = "episodes" }) { Text(prefs.tr("选集")) }
+                DropdownMenu(activeSheet == "episodes", { activeSheet = null }) {
                     val index=work.chapters.indexOfFirst { it.id==chapter.id }
                     for ((offset,label) in listOf(-1 to "上一集",1 to "下一集")) {
                         val target=work.chapters.getOrNull(index+offset)
                         DropdownMenuItem(text={Text(prefs.tr(label))},enabled=target!=null,onClick={
-                            menu=null
+                            activeSheet=null
                             target?.let { leave { select(it.id) } }
                         })
                     }
                     work.chapters.forEach { row -> DropdownMenuItem(text = { Text(row.title) }, onClick = {
-                        menu = null
+                        activeSheet = null
                         if (row.id != chapter.id) leave { select(row.id) }
                     }) }
                 }
             }
-            if (lines != null && options.size > 1) Box {
-                TextButton(onClick = { menu = "quality" }) { Text(options.getOrNull(line)?.label ?: prefs.tr("清晰度")) }
-                DropdownMenu(menu == "quality", { menu = null }) {
-                    options.forEachIndexed { index, option -> DropdownMenuItem(text = { Text(option.label) }, onClick = {
-                        menu = null
-                        if (index != line) {
-                            error = null
-                            needsConfirmation = false
-                            requestedPage = null
-                            if (ready) resume = player.currentPosition
-                            wantedPlay = player.playWhenReady
-                            save()
-                            ready = false
-                            player.stop()
-                            line = index
-                        }
-                    }) }
-                }
-            }
-            if (webTarget == null) TextButton(onClick = { menu = if (menu == "volume") null else "volume" }) { Text(prefs.tr("音量")) }
         }
-        if (menu == "volume") Slider(volume, ::changeVolume, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
     }
 }

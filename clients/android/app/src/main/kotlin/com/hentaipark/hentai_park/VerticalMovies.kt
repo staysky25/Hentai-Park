@@ -285,6 +285,14 @@ internal fun VerticalMovies(store:ProgressStore, source:String, clips:List<Movie
     val playbackVisible = foreground && !pager.isScrollInProgress && !dragging
     var expanded by rememberSaveable(current.identity) { mutableStateOf(false) }
     var clean by rememberSaveable {mutableStateOf(false)}
+    var seekRipple by remember { mutableStateOf<SeekRippleState?>(null) }
+    var speedRamp by remember { mutableStateOf<SpeedRampState?>(null) }
+    var hudState by remember { mutableStateOf<PlayerHudState?>(null) }
+    LaunchedEffect(current.identity) {
+        seekRipple = null
+        speedRamp = null
+        hudState = null
+    }
     var favorite by remember(current.identity){mutableStateOf(false)}
     var writeFailed by remember(current.identity){mutableStateOf(false)}
     val scope=rememberCoroutineScope()
@@ -361,9 +369,27 @@ internal fun VerticalMovies(store:ProgressStore, source:String, clips:List<Movie
                     if(player!=null)AndroidView(factory={PlayerView(it).apply {useController=false}},update={it.player=player},
                         onRelease={it.player=null},modifier=Modifier.fillMaxSize())
                     if(index==pager.settledPage && active?.ready!=true && active?.failed!=true)CircularProgressIndicator()
-                    Box(Modifier.fillMaxSize().clickable { clean=!clean })
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .telegramShortVideoGestures(
+                                playerProvider = { slots[clip.identity]?.player },
+                                onSingleTap = { clean = !clean },
+                                onSeekRipple = { seekRipple = it },
+                                onSpeedRamp = { speedRamp = it },
+                                onHud = { hudState = it },
+                                onSeekCommit = { slots[clip.identity]?.save() },
+                            ),
+                    )
                 }
             }
+            DoubleTapSeekOverlay(ripple = seekRipple, prefs = prefs)
+            SpeedRampPill(
+                ramp = speedRamp,
+                prefs = prefs,
+                modifier = Modifier.align(Alignment.TopCenter).systemBarsPadding().padding(top = 20.dp),
+            )
+            PlayerStatusHud(hud = hudState, prefs = prefs)
             if(active?.failed==true) Surface(modifier=Modifier.align(Alignment.Center)){
                 key(current.identity) {
                     SourceRetry(source,prefs,active.problem,"媒体播放失败",active.original){

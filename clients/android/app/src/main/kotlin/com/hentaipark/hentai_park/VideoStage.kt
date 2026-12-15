@@ -3,22 +3,23 @@ package com.hentaipark.hentai_park
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import android.graphics.Rect
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
+import android.view.LayoutInflater
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.ViewConfiguration
+import android.widget.FrameLayout
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.findViewTreeLifecycleOwner
-import android.view.KeyEvent
-import android.view.MotionEvent
-import android.view.View
-import android.view.ViewConfiguration
-import android.view.ViewGroup
-import android.widget.FrameLayout
 import androidx.media3.common.Player
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import androidx.media3.ui.TimeBar
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 internal tailrec fun Context.activity(): Activity? = when (this) {
@@ -27,192 +28,559 @@ internal tailrec fun Context.activity(): Activity? = when (this) {
     else -> null
 }
 
+internal enum class SeekDirection { REWIND, FORWARD }
+
+internal data class SeekRippleState(
+    val direction: SeekDirection,
+    val accumulatedSeconds: Int,
+    val tapXFraction: Float,
+    val tapYFraction: Float,
+    val nonce: Long,
+)
+
+internal data class SpeedRampState(
+    val speed: Float,
+    val baseSpeed: Float,
+    val progress: Float,
+)
+
+internal sealed interface PlayerHudState {
+    data class Brightness(val percent: Int) : PlayerHudState
+    data class Volume(val percent: Int) : PlayerHudState
+    data class Scrub(
+        val targetMs: Long,
+        val deltaMs: Long,
+        val durationMs: Long,
+        val speedLabel: String? = null,
+    ) : PlayerHudState
+    data class ZoomMode(val filled: Boolean) : PlayerHudState
+    data class PlayToggle(val playing: Boolean) : PlayerHudState
+}
+
+internal interface VideoStageCallbacks {
+    fun onSingleTap()
+    fun onSeekRipple(state: SeekRippleState?)
+    fun onSpeedRamp(state: SpeedRampState?)
+    fun onHud(state: PlayerHudState?)
+    fun onDismissProgress(progress: Float)
+    fun onDismissCommit()
+    fun onResizeModeChanged(resizeMode: Int)
+    fun onToggleFullscreen()
+    fun onExitFullscreen()
+    fun onSeekCommit() {}
+}
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal class VideoStage(context: Context, val playback: Player, val volume:()->Float, val changeVolume: (Float) -> Unit, val mute:()->Unit,
-                          val fullscreen: (Boolean) -> Unit, controlsVisible: (Boolean) -> Unit,
-                          val preview: (Long?) -> Unit) : FrameLayout(context) {
-    private val display = PlayerView(context).apply {
+internal class VideoStage(
+    context: Context,
+    val playback: Player,
+    val volume: () -> Float,
+    val changeVolume: (Float) -> Unit,
+    val mute: () -> Unit,
+    var callbacks: VideoStageCallbacks,
+    useTextureView: Boolean = false,
+) : FrameLayout(context) {
+
+    private val display: PlayerView = (if (useTextureView) {
+        LayoutInflater.from(context).inflate(R.layout.offline_player, null) as PlayerView
+    } else {
+        PlayerView(context)
+    }).apply {
         player = playback
-        setFullscreenButtonClickListener { fullscreen(it) }
-        setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { controlsVisible(it == View.VISIBLE) })
+        useController = false
+        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
     }
-    fun updateFullscreen(active: Boolean) = display.setFullscreenButtonState(active)
+
+    var gesturesLocked: Boolean = false
+    var allowHorizontalSeekDrag: Boolean = true
+    var forceLive: Boolean = false
+
+    private fun canSeek(): Boolean =
+        !forceLive && !playback.isCurrentMediaItemLive && playback.isCurrentMediaItemSeekable
+
+    private fun canBoost(): Boolean =
+        !forceLive && playback.currentMediaItem != null && !playback.isCurrentMediaItemLive
+
+    fun updateResizeMode(mode: Int) {
+        if (display.resizeMode != mode) {
+            display.resizeMode = mode
+        }
+    }
+
     private val window = context.activity()?.window
     private val initialBrightness = window?.attributes?.screenBrightness ?: -1f
-    private var requestedBrightness:Float?=null
-    private var hostLifecycle:Lifecycle?=null
-    private fun brightness(level:Float) {
-        window?.let { w -> w.attributes=w.attributes.apply { screenBrightness=level } }
+    private var requestedBrightness: Float? = null
+    private var hostLifecycle: Lifecycle? = null
+
+    private fun brightness(level: Float) {
+        window?.let { w -> w.attributes = w.attributes.apply { screenBrightness = level } }
     }
-    private val observer=LifecycleEventObserver { _,event ->
-        when(event) {
-            Lifecycle.Event.ON_STOP -> brightness(initialBrightness)
+
+    private val observer = LifecycleEventObserver { _, event ->
+        when (event) {
+            Lifecycle.Event.ON_STOP -> {
+                endBoost()
+                brightness(initialBrightness)
+            }
             Lifecycle.Event.ON_START -> requestedBrightness?.let(::brightness)
             else -> Unit
         }
     }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        hostLifecycle=findViewTreeLifecycleOwner()?.lifecycle
+        hostLifecycle = findViewTreeLifecycleOwner()?.lifecycle
         hostLifecycle?.addObserver(observer)
     }
+
     override fun onDetachedFromWindow() {
         hostLifecycle?.removeObserver(observer)
-        hostLifecycle=null
+        hostLifecycle = null
+        clearPendingRunnables()
+        endBoost()
         brightness(initialBrightness)
         super.onDetachedFromWindow()
     }
-    override fun dispatchKeyEvent(event:KeyEvent):Boolean {
-        if (event.keyCode==KeyEvent.KEYCODE_M && event.hasNoModifiers()) {
-            if (event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0) mute()
-            return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
+
     private val density = resources.displayMetrics.density
-    private enum class Drag { SEEK, BRIGHTNESS, VOLUME }
+    private val touchSlop = 12f * density
+    private val doubleTapSlop = ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat()
+
+    private enum class Drag { SEEK, BRIGHTNESS, VOLUME, DISMISS }
+
     private var drag: Drag? = null
     private var enabledStart = false
+    private var pinchActive = false
+    private var pinchScale = 1f
     private var x0 = 0f
     private var y0 = 0f
     private var startTime = 0L
     private var startBrightness = 1f
     private var startVolume = 1f
     private var target = 0L
-    private var lastTap = 0L
+    private var lastTapAt = 0L
     private var tapX = 0f
     private var tapY = 0f
+
     private var previousSpeed: Float? = null
-    private val boost = Runnable {
-        if (enabledStart && drag == null && previousSpeed == null &&
-            playback.currentMediaItem != null && !playback.isCurrentMediaItemLive) {
-            previousSpeed = playback.playbackParameters.speed
-            playback.setPlaybackSpeed(2f)
+    private var boostAnchorX = 0f
+    private var lastSpeedStep = 15
+
+    private var accumulateDirection: SeekDirection? = null
+    private var accumulatedSeconds = 0
+    private var accumulateAnchorMs = 0L
+    private var accumulateExpiresAt = 0L
+    private var rippleNonce = 0L
+
+    private val singleTapRunnable = Runnable {
+        callbacks.onSingleTap()
+    }
+
+    private val clearRippleRunnable = Runnable {
+        accumulateDirection = null
+        accumulatedSeconds = 0
+        callbacks.onSeekRipple(null)
+    }
+
+    private val clearHudRunnable = Runnable {
+        callbacks.onHud(null)
+    }
+
+    private val boostRunnable = Runnable {
+        if (enabledStart && !gesturesLocked && !pinchActive && drag == null &&
+            previousSpeed == null && canBoost()
+        ) {
+            val base = playback.playbackParameters.speed
+            previousSpeed = base
+            boostAnchorX = x0
+            lastSpeedStep = 15
+            playback.setPlaybackSpeed(1.5f)
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            callbacks.onSpeedRamp(SpeedRampState(speed = 1.5f, baseSpeed = base, progress = 0f))
         }
     }
 
-    init { addView(display, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)) }
-    private fun controlAt(view: View, x: Int, y: Int): Boolean {
-        if (view.visibility != View.VISIBLE || !view.isShown) return false
-        val rect = Rect()
-        if (!view.getGlobalVisibleRect(rect) || !rect.contains(x, y)) return false
-        if (view is TimeBar || (view !is ViewGroup && view.isClickable)) return true
-        if (view is ViewGroup) for (i in 0 until view.childCount) {
-            if (controlAt(view.getChildAt(i), x, y)) return true
-        }
-        return false
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                if (gesturesLocked) return false
+                pinchActive = true
+                pinchScale = 1f
+                removeCallbacks(boostRunnable)
+                removeCallbacks(singleTapRunnable)
+                endBoost()
+                drag = null
+                return true
+            }
+
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                if (gesturesLocked) return false
+                pinchScale *= detector.scaleFactor
+                if (pinchScale > 1.15f && display.resizeMode != AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
+                    display.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    callbacks.onResizeModeChanged(AspectRatioFrameLayout.RESIZE_MODE_ZOOM)
+                    showTransientHud(PlayerHudState.ZoomMode(filled = true))
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    pinchScale = 1f
+                } else if (pinchScale < 0.85f && display.resizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT) {
+                    display.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    callbacks.onResizeModeChanged(AspectRatioFrameLayout.RESIZE_MODE_FIT)
+                    showTransientHud(PlayerHudState.ZoomMode(filled = false))
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    pinchScale = 1f
+                }
+                return true
+            }
+        },
+    )
+
+    init {
+        addView(display, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
-    private fun cancelChild(event: MotionEvent) {
-        val cancel = MotionEvent.obtain(event)
-        cancel.action = MotionEvent.ACTION_CANCEL
-        super.dispatchTouchEvent(cancel)
-        cancel.recycle()
+
+    private fun clearPendingRunnables() {
+        removeCallbacks(singleTapRunnable)
+        removeCallbacks(clearRippleRunnable)
+        removeCallbacks(clearHudRunnable)
+        removeCallbacks(boostRunnable)
     }
+
+    private fun showTransientHud(hud: PlayerHudState, delayMs: Long = 750L) {
+        removeCallbacks(clearHudRunnable)
+        callbacks.onHud(hud)
+        postDelayed(clearHudRunnable, delayMs)
+    }
+
     private fun endBoost(): Boolean {
-        removeCallbacks(boost)
+        removeCallbacks(boostRunnable)
         val original = previousSpeed ?: return false
         previousSpeed = null
         playback.setPlaybackSpeed(original)
+        callbacks.onSpeedRamp(null)
         return true
     }
+
+    private fun triggerSeekStep(direction: SeekDirection, tapXFrac: Float, tapYFrac: Float, resetAccumulator: Boolean) {
+        if (!canSeek()) return
+        val duration = playback.duration.coerceAtLeast(0L)
+        val basePos = if (resetAccumulator || accumulateDirection != direction) {
+            accumulatedSeconds = 0
+            playback.currentPosition.coerceAtLeast(0L)
+        } else {
+            accumulateAnchorMs
+        }
+        val nextSeconds = accumulatedSeconds + 10
+        val signedDeltaMs = (if (direction == SeekDirection.FORWARD) 1L else -1L) * nextSeconds * 1000L
+        val targetPos = (basePos + signedDeltaMs).coerceIn(0L, duration)
+        accumulateDirection = direction
+        accumulatedSeconds = nextSeconds
+        accumulateAnchorMs = basePos
+        accumulateExpiresAt = android.os.SystemClock.uptimeMillis() + ACCUMULATE_WINDOW_MS
+        playback.seekTo(targetPos)
+        callbacks.onSeekCommit()
+        rippleNonce++
+        callbacks.onSeekRipple(
+            SeekRippleState(
+                direction = direction,
+                accumulatedSeconds = nextSeconds,
+                tapXFraction = tapXFrac,
+                tapYFraction = tapYFrac,
+                nonce = rippleNonce,
+            ),
+        )
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        removeCallbacks(clearRippleRunnable)
+        postDelayed(clearRippleRunnable, ACCUMULATE_WINDOW_MS)
+    }
+
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (!hasWindowFocus) {
             enabledStart = false
+            pinchActive = false
             endBoost()
         }
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!event.hasNoModifiers()) return super.dispatchKeyEvent(event)
+        val keyCode = event.keyCode
+        if (gesturesLocked) {
+            if (keyCode == KeyEvent.KEYCODE_ESCAPE && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                callbacks.onSingleTap()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+        when (keyCode) {
+            KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_K -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    val willPlay = !playback.playWhenReady
+                    if (willPlay) playback.play() else playback.pause()
+                    showTransientHud(PlayerHudState.PlayToggle(willPlay), 650L)
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (canSeek()) {
+                        val dir = if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) SeekDirection.FORWARD else SeekDirection.REWIND
+                        val withinWindow = android.os.SystemClock.uptimeMillis() <= accumulateExpiresAt && accumulateDirection == dir
+                        triggerSeekStep(dir, if (dir == SeekDirection.FORWARD) 0.8f else 0.2f, 0.5f, !withinWindow)
+                    }
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    val delta = if (keyCode == KeyEvent.KEYCODE_DPAD_UP) 0.05f else -0.05f
+                    val next = (volume() + delta).coerceIn(0f, 1f)
+                    changeVolume(next)
+                    showTransientHud(PlayerHudState.Volume((next * 100f).roundToInt()))
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_M -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    mute()
+                    showTransientHud(PlayerHudState.Volume((volume() * 100f).roundToInt()))
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_F -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    callbacks.onToggleFullscreen()
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_ESCAPE -> {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    callbacks.onExitFullscreen()
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        if (event.pointerCount > 1) {
+            if (!gesturesLocked) {
+                pinchActive = true
+                enabledStart = false
+                removeCallbacks(boostRunnable)
+                removeCallbacks(singleTapRunnable)
+                endBoost()
+                drag = null
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                pinchActive = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            return true
+        }
+        if (pinchActive) {
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                pinchActive = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            return true
+        }
+
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 x0 = event.x
                 y0 = event.y
                 drag = null
-                enabledStart = y0 >= 16 * density && y0 < height - 48 * density &&
-                    !controlAt(display, event.rawX.toInt(), event.rawY.toInt())
-                startTime = playback.currentPosition
+                enabledStart = y0 >= 16f * density && y0 < height - 24f * density
+                startTime = playback.currentPosition.coerceAtLeast(0L)
                 target = startTime
                 startVolume = volume()
-                startBrightness = window?.attributes?.screenBrightness?.takeIf { it >= 0 } ?:
-                    (Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)
-                if (enabledStart) postDelayed(boost, ViewConfiguration.getLongPressTimeout().toLong())
+                startBrightness = window?.attributes?.screenBrightness?.takeIf { it >= 0f }
+                    ?: (Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)
+                if (enabledStart && !gesturesLocked) {
+                    postDelayed(boostRunnable, LONG_PRESS_SPEED_TIMEOUT_MS)
+                }
             }
-            MotionEvent.ACTION_MOVE -> if (enabledStart && width > 0 && height > 0) {
-                val dx = event.x - x0
-                val dy = event.y - y0
-                if (drag == null && hypot(dx, dy) >= 12 * density) {
-                    removeCallbacks(boost)
-                    if (previousSpeed != null) return true
-                    drag = when {
-                        abs(dx) > abs(dy) && playback.isCurrentMediaItemSeekable -> Drag.SEEK
-                        abs(dy) >= abs(dx) && x0 < width / 3f -> Drag.BRIGHTNESS
-                        abs(dy) >= abs(dx) && x0 > width * 2 / 3f -> Drag.VOLUME
-                        else -> null
-                    }
-                    if (drag != null) {
-                        lastTap = 0
-                        cancelChild(event)
-                        parent.requestDisallowInterceptTouchEvent(true)
-                    }
-                }
-                when (drag) {
-                    Drag.SEEK -> {
-                        val duration = playback.duration.coerceAtLeast(0)
-                        target = (startTime + dx.toDouble() / width * minOf(duration, 120000L)).roundToLong().coerceIn(0, duration)
-                        preview(target)
-                    }
-                    Drag.BRIGHTNESS -> {
-                        val level=(startBrightness-dy/height).coerceIn(0f,1f)
-                        requestedBrightness=level
-                        brightness(level)
-                    }
-                    Drag.VOLUME -> changeVolume((startVolume - dy / height).coerceIn(0f, 1f))
-                    null -> return super.dispatchTouchEvent(event)
-                }
-                return true
-            }
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
-                if (endBoost()) {
-                    cancelChild(event)
-                    return true
-                }
-                if (drag != null) {
-                    if (event.actionMasked == MotionEvent.ACTION_UP && drag == Drag.SEEK) playback.seekTo(target)
-                    preview(null)
-                    drag = null
-                    parent.requestDisallowInterceptTouchEvent(false)
-                    return true
-                }
-                if (enabledStart && event.actionMasked == MotionEvent.ACTION_UP && hypot(event.x - x0, event.y - y0) < 12 * density) {
-                    val elapsed = event.eventTime - lastTap
-                    if (elapsed in 1..ViewConfiguration.getDoubleTapTimeout().toLong() &&
-                        hypot(x0 - tapX, y0 - tapY) < ViewConfiguration.get(context).scaledDoubleTapSlop) {
-                        lastTap = 0
-                        cancelChild(event)
-                        when {
-                            x0 <= width * .2f && playback.isCurrentMediaItemSeekable -> playback.seekTo((startTime - 5000).coerceAtLeast(0))
-                            x0 >= width * .8f && playback.isCurrentMediaItemSeekable -> playback.seekTo(minOf(startTime + 5000, playback.duration.coerceAtLeast(0)))
-                            playback.playWhenReady -> playback.pause()
-                            else -> playback.play()
+
+            MotionEvent.ACTION_MOVE -> {
+                if (gesturesLocked) return true
+                if (enabledStart && width > 0 && height > 0) {
+                    val base = previousSpeed
+                    if (base != null) {
+                        val dx = event.x - boostAnchorX
+                        val progress = (dx / (120f * density)).coerceIn(0f, 1f)
+                        val step = 15 + (progress * 10f).roundToInt()
+                        val nextSpeed = step / 10f
+                        if (step != lastSpeedStep) {
+                            lastSpeedStep = step
+                            playback.setPlaybackSpeed(nextSpeed)
+                            if (step == 15 || step == 20 || step == 25) {
+                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            callbacks.onSpeedRamp(SpeedRampState(speed = nextSpeed, baseSpeed = base, progress = progress))
+                        } else {
+                            callbacks.onSpeedRamp(SpeedRampState(speed = nextSpeed, baseSpeed = base, progress = progress))
                         }
                         return true
                     }
-                    lastTap = event.eventTime
+
+                    val dx = event.x - x0
+                    val dy = event.y - y0
+                    if (drag == null && hypot(dx, dy) >= touchSlop) {
+                        removeCallbacks(boostRunnable)
+                        removeCallbacks(singleTapRunnable)
+                        drag = when {
+                            allowHorizontalSeekDrag && abs(dx) > abs(dy) && canSeek() -> Drag.SEEK
+                            abs(dy) >= abs(dx) && x0 < width / 3f -> Drag.BRIGHTNESS
+                            abs(dy) >= abs(dx) && x0 > width * 2f / 3f -> Drag.VOLUME
+                            abs(dy) >= abs(dx) && dy > 0f -> Drag.DISMISS
+                            else -> null
+                        }
+                        if (drag != null) {
+                            lastTapAt = 0L
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                    }
+
+                    when (drag) {
+                        Drag.SEEK -> {
+                            removeCallbacks(clearHudRunnable)
+                            val duration = playback.duration.coerceAtLeast(0L)
+                            target = (startTime + dx.toDouble() / width * minOf(duration, 120_000L))
+                                .roundToLong()
+                                .coerceIn(0L, duration)
+                            callbacks.onHud(PlayerHudState.Scrub(target, target - startTime, duration))
+                        }
+                        Drag.BRIGHTNESS -> {
+                            removeCallbacks(clearHudRunnable)
+                            val level = (startBrightness - dy / height).coerceIn(0f, 1f)
+                            requestedBrightness = level
+                            brightness(level)
+                            callbacks.onHud(PlayerHudState.Brightness((level * 100f).roundToInt()))
+                        }
+                        Drag.VOLUME -> {
+                            removeCallbacks(clearHudRunnable)
+                            val level = (startVolume - dy / height).coerceIn(0f, 1f)
+                            changeVolume(level)
+                            callbacks.onHud(PlayerHudState.Volume((level * 100f).roundToInt()))
+                        }
+                        Drag.DISMISS -> {
+                            val progress = (dy / (140f * density)).coerceIn(0f, 1f)
+                            callbacks.onDismissProgress(progress)
+                        }
+                        null -> Unit
+                    }
+                    return true
+                }
+            }
+
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
+                if (endBoost()) {
+                    return true
+                }
+                val activeDrag = drag
+                if (activeDrag != null) {
+                    drag = null
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    when (activeDrag) {
+                        Drag.SEEK -> {
+                            if (event.actionMasked == MotionEvent.ACTION_UP) {
+                                playback.seekTo(target)
+                                callbacks.onSeekCommit()
+                            }
+                            callbacks.onHud(null)
+                        }
+                        Drag.BRIGHTNESS, Drag.VOLUME -> {
+                            postDelayed(clearHudRunnable, 650L)
+                        }
+                        Drag.DISMISS -> {
+                            val dy = event.y - y0
+                            if (event.actionMasked == MotionEvent.ACTION_UP && dy >= 96f * density) {
+                                callbacks.onDismissProgress(0f)
+                                callbacks.onDismissCommit()
+                            } else {
+                                callbacks.onDismissProgress(0f)
+                            }
+                        }
+                    }
+                    return true
+                }
+
+                removeCallbacks(boostRunnable)
+                if (enabledStart && event.actionMasked == MotionEvent.ACTION_UP && hypot(event.x - x0, event.y - y0) < touchSlop) {
+                    if (gesturesLocked) {
+                        callbacks.onSingleTap()
+                        return true
+                    }
+
+                    val w = width.coerceAtLeast(1)
+                    val h = height.coerceAtLeast(1)
+                    val xFrac = (x0 / w).coerceIn(0f, 1f)
+                    val yFrac = (y0 / h).coerceIn(0f, 1f)
+                    val tapZoneDirection = when {
+                        xFrac <= 0.35f -> SeekDirection.REWIND
+                        xFrac >= 0.65f -> SeekDirection.FORWARD
+                        else -> null
+                    }
+
+                    val now = event.eventTime
+                    if (android.os.SystemClock.uptimeMillis() <= accumulateExpiresAt &&
+                        tapZoneDirection != null && tapZoneDirection == accumulateDirection &&
+                        canSeek()
+                    ) {
+                        removeCallbacks(singleTapRunnable)
+                        lastTapAt = 0L
+                        triggerSeekStep(tapZoneDirection, xFrac, yFrac, resetAccumulator = false)
+                        return true
+                    }
+
+                    val elapsed = now - lastTapAt
+                    if (elapsed in 1..DOUBLE_TAP_TIMEOUT_MS && hypot(x0 - tapX, y0 - tapY) < doubleTapSlop) {
+                        removeCallbacks(singleTapRunnable)
+                        lastTapAt = 0L
+                        when {
+                            tapZoneDirection != null && canSeek() -> {
+                                triggerSeekStep(tapZoneDirection, xFrac, yFrac, resetAccumulator = true)
+                            }
+                            else -> {
+                                val willPlay = !playback.playWhenReady
+                                if (willPlay) playback.play() else playback.pause()
+                                showTransientHud(PlayerHudState.PlayToggle(willPlay), 650L)
+                            }
+                        }
+                        return true
+                    }
+
+                    lastTapAt = now
                     tapX = x0
                     tapY = y0
+                    removeCallbacks(singleTapRunnable)
+                    postDelayed(singleTapRunnable, DOUBLE_TAP_TIMEOUT_MS)
+                    return true
                 }
             }
         }
-        return super.dispatchTouchEvent(event)
+        return true
     }
+
     fun detach() {
+        clearPendingRunnables()
         endBoost()
-        display.setControllerVisibilityListener(null as PlayerView.ControllerVisibilityListener?)
         display.player = null
         window?.let { w ->
             val params = w.attributes
             params.screenBrightness = initialBrightness
             w.attributes = params
         }
+    }
+
+    private companion object {
+        const val DOUBLE_TAP_TIMEOUT_MS = 220L
+        const val ACCUMULATE_WINDOW_MS = 700L
+        const val LONG_PRESS_SPEED_TIMEOUT_MS = 320L
     }
 }

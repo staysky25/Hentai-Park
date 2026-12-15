@@ -2228,5 +2228,17 @@
   "确认应用锁 PIN": "Confirm app lock PIN",
   "应用锁需要设置 PIN": "Set an app lock PIN first",
   "后台自动锁定（秒）": "Background auto-lock (seconds)",
-  "PIN 不正确": "Incorrect PIN"
+  "PIN 不正确": "Incorrect PIN",
+  "{seconds} 秒": "{seconds}s",
+  "向右滑动加速": "Slide right to speed up",
+  "精细拖动 {rate}": "Fine scrubbing {rate}",
+  "铺满屏幕": "Fill screen",
+  "适应画面": "Fit screen",
+  "点击解锁": "Tap to unlock",
+  "画中画": "Picture-in-Picture",
+  "锁定屏幕": "Lock screen",
+  "重播": "Replay",
+  "取消静音": "Unmute",
+  "静音": "Mute",
+  "进入全屏": "Fullscreen"
 }

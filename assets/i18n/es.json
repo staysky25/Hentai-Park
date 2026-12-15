@@ -2228,5 +2228,17 @@
   "确认应用锁 PIN": "Confirmar PIN de bloqueo",
   "应用锁需要设置 PIN": "Configura primero un PIN de bloqueo",
   "后台自动锁定（秒）": "Bloqueo automático en segundo plano (segundos)",
-  "PIN 不正确": "PIN incorrecto"
+  "PIN 不正确": "PIN incorrecto",
+  "{seconds} 秒": "{seconds} s",
+  "向右滑动加速": "Desliza a la derecha para acelerar",
+  "精细拖动 {rate}": "Desplazamiento fino {rate}",
+  "铺满屏幕": "Llenar pantalla",
+  "适应画面": "Ajustar a pantalla",
+  "点击解锁": "Toca para desbloquear",
+  "画中画": "Imagen en imagen",
+  "锁定屏幕": "Bloquear pantalla",
+  "重播": "Volver a reproducir",
+  "取消静音": "Activar sonido",
+  "静音": "Silenciar",
+  "进入全屏": "Pantalla completa"
 }

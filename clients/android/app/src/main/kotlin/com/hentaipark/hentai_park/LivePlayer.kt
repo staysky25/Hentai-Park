@@ -12,14 +12,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -64,6 +62,7 @@ internal fun LivePlayer(source:String,work:String,title:String,manifest:JSONObje
         val observer=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_STOP){wanted=false;player.pause()}}
         val listener=object:Player.Listener{
             override fun onPlaybackStateChanged(state:Int){if(state==Player.STATE_READY)ready=true}
+            override fun onPlayWhenReadyChanged(playWhenReady:Boolean,reason:Int){wanted=playWhenReady}
             override fun onPlayerError(error:PlaybackException){problem=streamFailure(activeRoute);failed=true}
         }
         player.addListener(listener);lifecycle.addObserver(observer)
@@ -95,10 +94,17 @@ internal fun LivePlayer(source:String,work:String,title:String,manifest:JSONObje
     }
     Column(Modifier.fillMaxSize().padding(horizontal=12.dp)){
         if(failed)SourceRetry(source,prefs,problem,"媒体播放失败",original){retry++}
-        else Box(Modifier.fillMaxWidth().aspectRatio(16f/9f)){
-            AndroidView(factory={PlayerView(it).apply{this.player=player;useController=false}},modifier=Modifier.fillMaxSize())
-            if(chat && hasChat)LiveChat(source,work,prefs)
-        }
+        else TelegramEmbeddedPlayer(
+            player=player,
+            prefs=prefs,
+            title=title,
+            modifier=Modifier.fillMaxWidth().aspectRatio(16f/9f),
+            forceLive=true,
+            options=lines,
+            selectedLine=line,
+            onSelectLine={line=it},
+            underlayContent={if(chat && hasChat)LiveChat(source,work,prefs)},
+        )
         Text(title,style=MaterialTheme.typography.titleLarge, fontFamily = androidx.compose.ui.text.font.FontFamily.Serif,
             fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(ParkGap.xs)) {

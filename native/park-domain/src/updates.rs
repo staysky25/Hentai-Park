@@ -1,7 +1,7 @@
 use semver::Version;
 use serde_json::Value;
 
-const GITHUB: &str = "https://github.com/twobirdsfly/Hentai-Park/releases";
+const GITHUB: &str = "https://github.com/staysky25/Hentai-Park/releases";
 #[derive(Debug)]
 pub struct InvalidRelease;
 #[derive(Clone)]

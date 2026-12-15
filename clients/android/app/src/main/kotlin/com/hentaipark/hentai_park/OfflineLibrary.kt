@@ -795,6 +795,17 @@ internal fun OfflineLibrary(store: ProgressStore, prefs: ReaderPreferences, rest
                                                     }
                                                 }
                                             }
+                                            if (group == "数据") {
+                                                SettingsDivider()
+                                                SettingAction(
+                                                    prefs.tr("检查软件更新"),
+                                                    appUpdateCheck.checkedVersion?.let { "HentaiPark v$it" },
+                                                    icon = R.drawable.refresh_action,
+                                                ) {
+                                                    settings = "关于"
+                                                    appUpdateCheck.check()
+                                                }
+                                            }
                                         }
                                     }
                                 }

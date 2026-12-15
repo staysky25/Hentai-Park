@@ -28,14 +28,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -798,7 +796,14 @@ private fun ArticleVideo(source:String,work:String,block:JSONObject,page:Int,pre
         finally{withContext(NonCancellable){watcher.cancelAndJoin();session?.close();request.close()}}
     }
     if(failed)Failure("媒体播放失败",prefs::tr){retry++}
-    else AndroidView(factory={PlayerView(it).apply{this.player=player}},modifier=Modifier.fillMaxSize())
+    else TelegramEmbeddedPlayer(
+        player=player,
+        prefs=prefs,
+        title=block.optString("title"),
+        modifier=Modifier.fillMaxSize(),
+        useTextureView=true,
+        allowInlineHorizontalSeek=false,
+    )
 }
 
 @Composable

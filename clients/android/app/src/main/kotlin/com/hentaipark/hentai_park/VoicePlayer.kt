@@ -13,7 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -23,7 +22,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import java.util.UUID
 import kotlinx.coroutines.*
 import uniffi.park_ffi.*
@@ -175,7 +173,7 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
                     problem=streamFailure(route);failed=true;ready=false
                 }
                 override fun onPlayWhenReadyChanged(playWhenReady:Boolean,reason:Int){
-                    if(reason==Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS || reason==Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)wanted=playWhenReady
+                    if(reason==Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST || reason==Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS || reason==Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY)wanted=playWhenReady
                 }
                 override fun onPlaybackStateChanged(state:Int){
                     if(state==Player.STATE_READY){started=true;ready=true;if(p.duration>0)durations[track.id]=p.duration}
@@ -268,8 +266,17 @@ internal fun VoicePlayer(store:ProgressStore,prefs:ReaderPreferences,source:Stri
         }
         if(backgroundError)Text(prefs.tr("后台播放不可用"))
         if(failed){SourceRetry(source,prefs,problem,"媒体播放失败",original){retry++};return@Column}
-        if(track.kind=="video")AndroidView(factory={PlayerView(it).apply{useController=false}},update={it.player=player},
-            modifier=Modifier.fillMaxWidth().aspectRatio(16f/9f))
+        if(track.kind=="video") player?.let { activePlayer ->
+            key(activePlayer) {
+                TelegramEmbeddedPlayer(
+                    player=activePlayer,
+                    prefs=prefs,
+                    title=track.name,
+                    modifier=Modifier.fillMaxWidth().aspectRatio(16f/9f),
+                    useTextureView=true,
+                )
+            }
+        }
         val combined=joined && tracks.all{durations[it.id]!=null}
         val prefix=if(combined)(0 until index).sumOf{durations.getValue(tracks[it].id)} else 0L
         val total=if(combined)tracks.sumOf{durations.getValue(it.id)} else durations[track.id]

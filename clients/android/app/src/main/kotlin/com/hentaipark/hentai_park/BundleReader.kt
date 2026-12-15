@@ -35,7 +35,6 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -43,7 +42,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -252,28 +250,29 @@ internal fun ArticleBitmap(image: Bitmap, description: String, expanded: Boolean
     }
 }
 
-@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 internal fun BundlePlayback(asset: BundleFile) {
     val context = LocalContext.current
+    val prefs = LocalParkPreferences.current
     val player = remember(asset) {
         createParkPlayer(context).apply {
-            setMediaSource(offlineMediaSource(context,asset))
+            setMediaSource(offlineMediaSource(context, asset))
             prepare()
             playWhenReady = true
         }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(player,lifecycle) {
+    DisposableEffect(player, lifecycle) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) player.pause() }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); player.release() }
     }
-    AndroidView(
-        factory = { android.view.LayoutInflater.from(it).inflate(R.layout.offline_player, null) as PlayerView },
-        update = { it.player = player },
-        onRelease = { it.player = null },
-        modifier = Modifier.fillMaxWidth().aspectRatio(16f/9f)
+    TelegramEmbeddedPlayer(
+        player = player,
+        prefs = prefs,
+        title = File(asset.path).nameWithoutExtension,
+        useTextureView = true,
+        allowInlineHorizontalSeek = false,
     )
 }
 

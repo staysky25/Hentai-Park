@@ -2,8 +2,20 @@ package com.hentaipark.hentai_park
 
 import android.app.Activity
 import android.app.KeyguardManager
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.Icon
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Rational
 import android.view.WindowManager
 import kotlinx.coroutines.launch
 import uniffi.park_ffi.Request
@@ -620,7 +632,140 @@ internal fun Activity.currentSizeModes(): List<android.view.Display.Mode> {
     return screen.supportedModes.filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
 }
 
+internal class PipHostController(private val activity: ComponentActivity) {
+    var inPictureInPicture by mutableStateOf(false)
+        internal set
+
+    val canEnterPip: Boolean
+        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    private var active = false
+    private var playing = false
+    private var seekable = false
+    private var aspectWidth = 16
+    private var aspectHeight = 9
+    private var onTogglePlay: (() -> Unit)? = null
+    private var onSeekBy: ((Long) -> Unit)? = null
+    internal var lockBlocked: Boolean = false
+
+    fun updateSession(
+        active: Boolean,
+        playing: Boolean,
+        seekable: Boolean,
+        aspectWidth: Int,
+        aspectHeight: Int,
+        onTogglePlay: () -> Unit,
+        onSeekBy: (Long) -> Unit,
+    ) {
+        this.active = active
+        this.playing = playing
+        this.seekable = seekable
+        this.aspectWidth = aspectWidth
+        this.aspectHeight = aspectHeight
+        this.onTogglePlay = onTogglePlay
+        this.onSeekBy = onSeekBy
+        syncParams()
+    }
+
+    fun clearSession() {
+        active = false
+        playing = false
+        seekable = false
+        onTogglePlay = null
+        onSeekBy = null
+        syncParams()
+    }
+
+    fun shouldAutoEnterOnLeave(): Boolean =
+        canEnterPip && active && playing && !lockBlocked
+
+    fun enterPip(): Boolean {
+        if (!canEnterPip || !active || lockBlocked) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return runCatching {
+                activity.enterPictureInPictureMode(buildParams())
+            }.getOrDefault(false)
+        }
+        return false
+    }
+
+    internal fun handleAction(controlType: Int) {
+        when (controlType) {
+            PIP_CONTROL_PLAY_PAUSE -> onTogglePlay?.invoke()
+            PIP_CONTROL_REWIND -> onSeekBy?.invoke(-10_000L)
+            PIP_CONTROL_FORWARD -> onSeekBy?.invoke(10_000L)
+        }
+    }
+
+    internal fun syncParams() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && canEnterPip) {
+            runCatching { activity.setPictureInPictureParams(buildParams()) }
+        }
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
+    private fun buildParams(): PictureInPictureParams {
+        val rawRatio = if (aspectWidth > 0 && aspectHeight > 0) aspectWidth.toFloat() / aspectHeight else 16f / 9f
+        val clamped = rawRatio.coerceIn(0.42f, 2.38f)
+        val ratio = Rational((clamped * 1000f).toInt().coerceAtLeast(420), 1000)
+        val actions = buildList {
+            if (active && seekable) {
+                add(makeAction(R.drawable.fast_rewind_arrow, "Rewind", PIP_CONTROL_REWIND, 2))
+            }
+            if (active) {
+                val icon = if (playing) R.drawable.pause_action else R.drawable.play_action
+                val title = if (playing) "Pause" else "Play"
+                add(makeAction(icon, title, PIP_CONTROL_PLAY_PAUSE, 1))
+            }
+            if (active && seekable) {
+                add(makeAction(R.drawable.fast_forward_arrow, "Forward", PIP_CONTROL_FORWARD, 3))
+            }
+        }
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(ratio)
+            .setActions(actions)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(active && playing && !lockBlocked)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
+    private fun makeAction(iconRes: Int, title: String, controlType: Int, requestCode: Int): RemoteAction {
+        val intent = Intent(ACTION_PIP_CONTROL)
+            .setPackage(activity.packageName)
+            .putExtra(EXTRA_PIP_CONTROL_TYPE, controlType)
+        val pending = PendingIntent.getBroadcast(
+            activity,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return RemoteAction(Icon.createWithResource(activity, iconRes), title, title, pending)
+    }
+
+    companion object {
+        const val ACTION_PIP_CONTROL = "com.hentaipark.hentai_park.PIP_CONTROL"
+        const val EXTRA_PIP_CONTROL_TYPE = "control_type"
+        const val PIP_CONTROL_PLAY_PAUSE = 1
+        const val PIP_CONTROL_REWIND = 2
+        const val PIP_CONTROL_FORWARD = 3
+    }
+}
+
+internal val LocalPipHost = staticCompositionLocalOf<PipHostController?> { null }
+
 class MainActivity : ComponentActivity() {
+    internal val pipHost by lazy { PipHostController(this) }
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != PipHostController.ACTION_PIP_CONTROL) return
+            val type = intent.getIntExtra(PipHostController.EXTRA_PIP_CONTROL_TYPE, 0)
+            pipHost.handleAction(type)
+        }
+    }
     private fun applyRefreshRate(hz: Int) {
         val modes = currentSizeModes()
         val target = (if (hz <= 0) modes.maxByOrNull { it.refreshRate }
@@ -680,6 +825,15 @@ class MainActivity : ComponentActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val filter = IntentFilter(PipHostController.ACTION_PIP_CONTROL)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(pipReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(pipReceiver, filter)
+            }
+        }
         libraryLink=intent.action==OPEN_LIBRARY_UPDATES
         authPending = savedInstanceState?.getBoolean("credentialPending") == true
         subscriptionLink=intent.action==OPEN_SUBSCRIPTIONS
@@ -808,7 +962,11 @@ class MainActivity : ComponentActivity() {
                     window.navigationBarColor = if (android.os.Build.VERSION.SDK_INT >= 26) background.toArgb() else android.graphics.Color.BLACK
                 }
             }
-            CompositionLocalProvider(LocalLayoutDirection provides prefs.layoutDirection, LocalParkPreferences provides prefs) {
+            LaunchedEffect(locked, preferences?.locked, preferences?.relockSeconds) {
+                pipHost.lockBlocked = locked || (preferences?.locked == true && preferences?.relockSeconds == 0)
+                pipHost.syncParams()
+            }
+            CompositionLocalProvider(LocalLayoutDirection provides prefs.layoutDirection, LocalParkPreferences provides prefs, LocalPipHost provides pipHost) {
                 MaterialTheme(colorScheme = scheme, shapes = parkShapes) {
                     FoldViewport(this@MainActivity) {
                         if (!prefs.confirmed) {
@@ -868,6 +1026,27 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+            pipHost.shouldAutoEnterOnLeave()
+        ) {
+            pipHost.enterPip()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        pipHost.inPictureInPicture = isInPictureInPictureMode
+    }
+
+    override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { unregisterReceiver(pipReceiver) }
+        }
+        super.onDestroy()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean("credentialPending", authPending)
