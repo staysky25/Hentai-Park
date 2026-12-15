@@ -803,6 +803,7 @@ private fun ArticleVideo(source:String,work:String,block:JSONObject,page:Int,pre
         modifier=Modifier.fillMaxSize(),
         useTextureView=true,
         allowInlineHorizontalSeek=false,
+        description=block.optString("caption").ifBlank { block.optString("text") },
     )
 }
 

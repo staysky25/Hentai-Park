@@ -1468,12 +1468,28 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     var saveError by remember { mutableStateOf(false) }
     var activeSheet by rememberSaveable { mutableStateOf<String?>(null) }
     var playbackSpeed by rememberSaveable { mutableFloatStateOf(1f) }
-    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var transform by remember { mutableStateOf(VideoTransformState()) }
     var controlsLocked by remember { mutableStateOf(false) }
     var seekRipple by remember { mutableStateOf<SeekRippleState?>(null) }
     var speedRamp by remember { mutableStateOf<SpeedRampState?>(null) }
     var hudState by remember { mutableStateOf<PlayerHudState?>(null) }
+    var transientHudJob by remember { mutableStateOf<Job?>(null) }
     var dismissProgress by remember { mutableFloatStateOf(0f) }
+
+    fun showTransientOverlayHud(state: PlayerHudState, durationMs: Long = 900L) {
+        transientHudJob?.cancel()
+        hudState = state
+        transientHudJob = scope.launch {
+            delay(durationMs)
+            if (hudState == state) hudState = null
+        }
+    }
+
+    LaunchedEffect(displayMode) {
+        if (transform.isZoomed) {
+            transform = transform.copy(zoomScale = 1f, panX = 0f, panY = 0f)
+        }
+    }
     var videoWidth by remember { mutableIntStateOf(16) }
     var videoHeight by remember { mutableIntStateOf(9) }
     var pipPlaying by remember { mutableStateOf(false) }
@@ -1803,7 +1819,10 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     override fun onSingleTap() { controlsVisible = !controlsVisible }
                     override fun onSeekRipple(state: SeekRippleState?) { seekRipple = state }
                     override fun onSpeedRamp(state: SpeedRampState?) { speedRamp = state }
-                    override fun onHud(state: PlayerHudState?) { hudState = state }
+                    override fun onHud(state: PlayerHudState?) {
+                        transientHudJob?.cancel()
+                        hudState = state
+                    }
                     override fun onDismissProgress(progress: Float) { dismissProgress = progress }
                     override fun onDismissCommit() {
                         if (latestDisplayMode != VideoDisplay.Inline) {
@@ -1813,7 +1832,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                             leave(latestBack)
                         }
                     }
-                    override fun onResizeModeChanged(resizeMode: Int) { setResizeMode(resizeMode) }
+                    override fun onTransformChanged(transform: VideoTransformState) { setTransformState(transform) }
                     override fun onToggleFullscreen() { toggleFullscreenAuto() }
                     override fun onExitFullscreen() {
                         if (latestDisplayMode != VideoDisplay.Inline) {
@@ -1822,7 +1841,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                         }
                     }
                     override fun onSeekCommit() { save() }
-                    private fun setResizeMode(mode: Int) { resizeMode = mode }
+                    private fun setTransformState(state: VideoTransformState) { transform = state }
                 }
             }
             Box(
@@ -1844,7 +1863,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     update = {
                         it.callbacks = stageCallbacks
                         it.gesturesLocked = controlsLocked
-                        it.updateResizeMode(resizeMode)
+                        it.updateTransform(transform)
                     },
                     onRelease = { it.detach() },
                     modifier = Modifier.fillMaxSize(),
@@ -1859,7 +1878,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                         controlsVisible = controlsVisible,
                         locked = controlsLocked,
                         playbackSpeed = playbackSpeed,
-                        resizeMode = resizeMode,
+                        transform = transform,
                         muted = volume <= 0f,
                         activeSheet = activeSheet,
                         canPip = pipHost?.canEnterPip == true,
@@ -1885,12 +1904,19 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                             playbackSpeed = speed
                             player.setPlaybackSpeed(speed)
                         },
-                        onToggleResizeMode = {
-                            resizeMode = if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
-                                AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            } else {
-                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                            }
+                        onCycleAspectMode = {
+                            val nextMode = transform.aspectMode.next()
+                            transform = transform.copy(aspectMode = nextMode, zoomScale = 1f, panX = 0f, panY = 0f)
+                            showTransientOverlayHud(PlayerHudState.AspectMode(nextMode))
+                        },
+                        onToggleMirror = {
+                            val nextMirrored = !transform.mirrored
+                            transform = transform.copy(mirrored = nextMirrored)
+                            showTransientOverlayHud(PlayerHudState.Mirror(nextMirrored))
+                        },
+                        onResetZoom = {
+                            transform = transform.copy(zoomScale = 1f, panX = 0f, panY = 0f)
+                            showTransientOverlayHud(PlayerHudState.ZoomLevel(1f))
                         },
                         onToggleMute = ::mute,
                         onTogglePortraitLandscape = {
@@ -1920,6 +1946,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                         seekRipple = seekRipple,
                         speedRamp = speedRamp,
                         hudState = hudState,
+                        description = description,
                     )
                 }
             }

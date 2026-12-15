@@ -2,6 +2,7 @@ package com.hentaipark.hentai_park
 
 import android.content.pm.ActivityInfo
 import android.database.ContentObserver
+import android.graphics.Bitmap
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
@@ -12,18 +13,22 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -36,8 +41,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -49,7 +56,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -59,8 +69,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
-import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.common.VideoSize
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -82,21 +93,33 @@ internal data class PlayerSnapshot(
     val speed: Float = 1f,
     val isSeekable: Boolean = false,
     val isLive: Boolean = false,
+    val mediaUri: String? = null,
+    val videoAspectRatio: Float = 16f / 9f,
 )
 
 @Composable
 internal fun rememberPlayerSnapshot(player: Player): PlayerSnapshot {
-    fun read() = PlayerSnapshot(
-        isPlaying = player.isPlaying,
-        playWhenReady = player.playWhenReady,
-        playbackState = player.playbackState,
-        positionMs = player.currentPosition.coerceAtLeast(0L),
-        bufferedMs = player.bufferedPosition.coerceAtLeast(0L),
-        durationMs = player.duration.coerceAtLeast(0L),
-        speed = player.playbackParameters.speed,
-        isSeekable = player.isCurrentMediaItemSeekable,
-        isLive = player.isCurrentMediaItemLive,
-    )
+    fun read(): PlayerSnapshot {
+        val size = player.videoSize
+        val aspect = if (size.width > 0 && size.height > 0) {
+            ((size.width * size.pixelWidthHeightRatio) / size.height).coerceIn(0.4f, 3f)
+        } else {
+            16f / 9f
+        }
+        return PlayerSnapshot(
+            isPlaying = player.isPlaying,
+            playWhenReady = player.playWhenReady,
+            playbackState = player.playbackState,
+            positionMs = player.currentPosition.coerceAtLeast(0L),
+            bufferedMs = player.bufferedPosition.coerceAtLeast(0L),
+            durationMs = player.duration.coerceAtLeast(0L),
+            speed = player.playbackParameters.speed,
+            isSeekable = player.isCurrentMediaItemSeekable,
+            isLive = player.isCurrentMediaItemLive,
+            mediaUri = player.currentMediaItem?.localConfiguration?.uri?.toString(),
+            videoAspectRatio = aspect,
+        )
+    }
 
     var snapshot by remember(player) { mutableStateOf(read()) }
 
@@ -114,6 +137,12 @@ internal fun rememberPlayerSnapshot(player: Player): PlayerSnapshot {
                 snapshot = read()
             }
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                snapshot = read()
+            }
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                snapshot = read()
+            }
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
                 snapshot = read()
             }
         }
@@ -294,6 +323,10 @@ internal fun PlayerStatusHud(
     hud: PlayerHudState?,
     prefs: ReaderPreferences,
     modifier: Modifier = Modifier,
+    previewBitmap: Bitmap? = null,
+    videoAspectRatio: Float = 16f / 9f,
+    chapters: List<VideoTimestampChapter> = emptyList(),
+    fullscreen: Boolean = false,
 ) {
     if (hud == null) return
     Box(modifier = modifier.fillMaxSize()) {
@@ -321,70 +354,84 @@ internal fun PlayerStatusHud(
                 )
             }
             is PlayerHudState.Scrub -> {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = ParkScrims.strong,
-                    contentColor = ParkScrims.onScrim,
-                    modifier = Modifier.align(Alignment.Center),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                val activeChapter = findActiveChapter(chapters, hud.targetMs)
+                if (hud.fromSeekBar) {
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .displayCutoutPadding(),
                     ) {
-                        Text(
-                            text = if (hud.durationMs > 0L) {
-                                "${formatVideoClock(hud.targetMs)} / ${formatVideoClock(hud.durationMs)}"
-                            } else {
-                                formatVideoClock(hud.targetMs)
-                            },
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = ParkScrims.onScrim,
+                        val density = LocalDensity.current
+                        val targetWidth = minOf(
+                            maxWidth - 24.dp,
+                            if (fullscreen) 184.dp else 156.dp,
+                        ).coerceAtLeast(120.dp)
+                        val padPx = with(density) { 12.dp.toPx() }
+                        val maxWidthPx = with(density) { maxWidth.toPx() }
+                        val cardWidthPx = with(density) { targetWidth.toPx() }
+                        val anchorPx = padPx + (maxWidthPx - 2f * padPx).coerceAtLeast(0f) * hud.anchorXFraction.coerceIn(0f, 1f)
+                        val maxLeftPx = (maxWidthPx - cardWidthPx - padPx).coerceAtLeast(padPx)
+                        val leftPx = (anchorPx - cardWidthPx / 2f).coerceIn(padPx, maxLeftPx)
+                        ScrubPreviewCard(
+                            hud = hud,
+                            previewBitmap = previewBitmap,
+                            videoAspectRatio = videoAspectRatio,
+                            activeChapter = activeChapter,
+                            prefs = prefs,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(bottom = 86.dp)
+                                .offset { IntOffset(leftPx.roundToInt(), 0) }
+                                .width(targetWidth),
                         )
-                        Text(
-                            text = formatSignedOffset(hud.deltaMs),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = ParkScrims.onScrim.copy(alpha = 0.85f),
-                        )
-                        hud.speedLabel?.let { rate ->
-                            Text(
-                                text = prefs.tr("精细拖动 {rate}", mapOf("rate" to rate)),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
                     }
+                } else {
+                    ScrubPreviewCard(
+                        hud = hud,
+                        previewBitmap = previewBitmap,
+                        videoAspectRatio = videoAspectRatio,
+                        activeChapter = activeChapter,
+                        prefs = prefs,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .widthIn(min = 148.dp, max = 210.dp),
+                    )
                 }
             }
-            is PlayerHudState.ZoomMode -> {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = ParkScrims.strong,
-                    contentColor = ParkScrims.onScrim,
+            is PlayerHudState.AspectMode -> {
+                val (iconRes, labelKey) = when (hud.mode) {
+                    VideoAspectMode.FIT -> R.drawable.aspect_fit to "适应画面"
+                    VideoAspectMode.FILL -> R.drawable.aspect_fill to "铺满屏幕"
+                    VideoAspectMode.STRETCH -> R.drawable.aspect_stretch to "拉伸填满"
+                }
+                HudStatusPill(
+                    iconRes = iconRes,
+                    label = prefs.tr(labelKey),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .displayCutoutPadding()
                         .padding(top = 56.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(
-                            painter = painterResource(if (hud.filled) R.drawable.aspect_fill else R.drawable.aspect_fit),
-                            contentDescription = null,
-                            tint = ParkScrims.onScrim,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = prefs.tr(if (hud.filled) "铺满屏幕" else "适应画面"),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = ParkScrims.onScrim,
-                        )
-                    }
-                }
+                )
+            }
+            is PlayerHudState.ZoomLevel -> {
+                HudStatusPill(
+                    iconRes = R.drawable.aspect_fill,
+                    label = "${formatPlaybackSpeed(hud.scale)}×",
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .displayCutoutPadding()
+                        .padding(top = 56.dp),
+                )
+            }
+            is PlayerHudState.Mirror -> {
+                HudStatusPill(
+                    iconRes = R.drawable.mirror_flip,
+                    label = prefs.tr(if (hud.mirrored) "水平镜像" else "已取消镜像"),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .displayCutoutPadding()
+                        .padding(top = 56.dp),
+                )
             }
             is PlayerHudState.PlayToggle -> {
                 Box(
@@ -403,6 +450,109 @@ internal fun PlayerStatusHud(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ScrubPreviewCard(
+    hud: PlayerHudState.Scrub,
+    previewBitmap: Bitmap?,
+    videoAspectRatio: Float,
+    activeChapter: VideoTimestampChapter?,
+    prefs: ReaderPreferences,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = ParkScrims.strong,
+        contentColor = ParkScrims.onScrim,
+        tonalElevation = 4.dp,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (previewBitmap != null) {
+                Image(
+                    bitmap = previewBitmap.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(videoAspectRatio.coerceIn(4f / 3f, 21f / 9f))
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black),
+                )
+            }
+            Text(
+                text = if (hud.durationMs > 0L) {
+                    "${formatVideoClock(hud.targetMs)} / ${formatVideoClock(hud.durationMs)}"
+                } else {
+                    formatVideoClock(hud.targetMs)
+                },
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = ParkScrims.onScrim,
+                maxLines = 1,
+            )
+            Text(
+                text = formatSignedOffset(hud.deltaMs),
+                style = MaterialTheme.typography.bodySmall,
+                color = ParkScrims.onScrim.copy(alpha = 0.85f),
+                maxLines = 1,
+            )
+            activeChapter?.let { ch ->
+                Text(
+                    text = ch.title,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ParkScrims.onScrim.copy(alpha = 0.9f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            hud.speedLabel?.let { rate ->
+                Text(
+                    text = prefs.tr("精细拖动 {rate}", mapOf("rate" to rate)),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HudStatusPill(
+    iconRes: Int,
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = ParkScrims.strong,
+        contentColor = ParkScrims.onScrim,
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = ParkScrims.onScrim,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = ParkScrims.onScrim,
+            )
         }
     }
 }
@@ -460,6 +610,7 @@ internal fun TelegramSeekBar(
     bufferedMs: Long,
     durationMs: Long,
     enabled: Boolean,
+    chapters: List<VideoTimestampChapter> = emptyList(),
     onInteraction: () -> Unit,
     onScrubChange: (PlayerHudState.Scrub?) -> Unit,
     onSeekCommit: (Long) -> Unit,
@@ -494,7 +645,16 @@ internal fun TelegramSeekBar(
                     val startPos = currentPosition
                     if (dur > 0L) {
                         val target = (dragFraction * dur).roundToLong().coerceIn(0L, dur)
-                        onScrubChange(PlayerHudState.Scrub(target, target - startPos, dur, null))
+                        onScrubChange(
+                            PlayerHudState.Scrub(
+                                targetMs = target,
+                                deltaMs = target - startPos,
+                                durationMs = dur,
+                                speedLabel = null,
+                                fromSeekBar = true,
+                                anchorXFraction = dragFraction,
+                            ),
+                        )
                     }
                     var lastX = down.position.x
                     while (true) {
@@ -521,7 +681,16 @@ internal fun TelegramSeekBar(
                         val d = currentDuration
                         if (d > 0L) {
                             val target = (dragFraction * d).roundToLong().coerceIn(0L, d)
-                            onScrubChange(PlayerHudState.Scrub(target, target - startPos, d, label))
+                            onScrubChange(
+                                PlayerHudState.Scrub(
+                                    targetMs = target,
+                                    deltaMs = target - startPos,
+                                    durationMs = d,
+                                    speedLabel = label,
+                                    fromSeekBar = true,
+                                    anchorXFraction = dragFraction,
+                                ),
+                            )
                         }
                     }
                 }
@@ -554,6 +723,19 @@ internal fun TelegramSeekBar(
                     cornerRadius = androidx.compose.ui.geometry.CornerRadius(corner, corner),
                 )
             }
+            if (durationMs > 0L && chapters.isNotEmpty()) {
+                for (ch in chapters) {
+                    if (ch.timeMs in 1L until durationMs) {
+                        val tickX = size.width * (ch.timeMs.toFloat() / durationMs).coerceIn(0f, 1f)
+                        drawLine(
+                            color = ParkScrims.onScrim.copy(alpha = 0.85f),
+                            start = Offset(tickX, top - 2f * density),
+                            end = Offset(tickX, top + trackHeight + 2f * density),
+                            strokeWidth = 2f * density,
+                        )
+                    }
+                }
+            }
             val thumbRadius = (if (dragging) 8f else 5.5f) * density
             val thumbX = (size.width * activeFraction).coerceIn(thumbRadius, (size.width - thumbRadius).coerceAtLeast(thumbRadius))
             drawCircle(
@@ -565,7 +747,7 @@ internal fun TelegramSeekBar(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun TelegramPlayerOverlay(
     player: Player,
@@ -576,7 +758,7 @@ internal fun TelegramPlayerOverlay(
     controlsVisible: Boolean,
     locked: Boolean,
     playbackSpeed: Float,
-    resizeMode: Int,
+    transform: VideoTransformState,
     muted: Boolean,
     activeSheet: String?,
     canPip: Boolean,
@@ -592,7 +774,9 @@ internal fun TelegramPlayerOverlay(
     onControlsVisibilityChange: (Boolean) -> Unit,
     onLockedChange: (Boolean) -> Unit,
     onPlaybackSpeedChange: (Float) -> Unit,
-    onToggleResizeMode: () -> Unit,
+    onCycleAspectMode: () -> Unit,
+    onToggleMirror: () -> Unit,
+    onResetZoom: () -> Unit,
     onToggleMute: () -> Unit,
     onTogglePortraitLandscape: () -> Unit,
     onToggleFullscreen: () -> Unit,
@@ -606,12 +790,55 @@ internal fun TelegramPlayerOverlay(
     speedRamp: SpeedRampState?,
     hudState: PlayerHudState?,
     forceLive: Boolean = false,
+    description: String = "",
+    videoChapters: List<VideoTimestampChapter> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     val snapshot = rememberPlayerSnapshot(player)
     val isLive = forceLive || snapshot.isLive
     var interactionNonce by remember { mutableIntStateOf(0) }
     var scrubbing by remember { mutableStateOf(false) }
+    var showRemainingTime by rememberSaveable { mutableStateOf(false) }
+
+    val parsedChapters = remember(description, snapshot.durationMs) {
+        parseVideoTimestamps(description, snapshot.durationMs)
+    }
+    val effectiveChapters = remember(videoChapters, parsedChapters) {
+        if (videoChapters.isNotEmpty()) videoChapters else parsedChapters
+    }
+
+    val mediaUri = snapshot.mediaUri
+    val extractor = remember(mediaUri, isLive) {
+        if (!isLive && !mediaUri.isNullOrBlank()) SeekThumbnailExtractor(mediaUri) else null
+    }
+    DisposableEffect(extractor) {
+        onDispose { extractor?.close() }
+    }
+    var previewBitmap by remember(extractor) { mutableStateOf<Bitmap?>(null) }
+    val activeScrub = hudState as? PlayerHudState.Scrub
+    val currentScrub by rememberUpdatedState(activeScrub)
+    val scrubBucket = if (activeScrub != null) {
+        val step = if (activeScrub.durationMs > 0L) {
+            (activeScrub.durationMs / 120L).coerceIn(1000L, 5000L)
+        } else {
+            2000L
+        }
+        activeScrub.targetMs.coerceAtLeast(0L) / step.coerceAtLeast(1L)
+    } else {
+        -1L
+    }
+    LaunchedEffect(extractor, scrubBucket) {
+        val scrub = currentScrub
+        if (extractor == null || scrub == null) {
+            previewBitmap = null
+            return@LaunchedEffect
+        }
+        previewBitmap = extractor.cachedOrNearest(scrub.targetMs, scrub.durationMs)
+        delay(95L)
+        extractor.frameAt(scrub.targetMs, scrub.durationMs)?.let { decoded ->
+            previewBitmap = decoded
+        }
+    }
 
     fun bump() {
         interactionNonce++
@@ -635,7 +862,7 @@ internal fun TelegramPlayerOverlay(
     val nextEpisode = chapters.getOrNull(chapterIndex + 1)
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 1. 常驻反馈层（双击波纹、长按倍速药丸、亮度/音量/拖动 HUD）
+        // 1. 常驻反馈层（双击波纹、长按倍速药丸、缩放复位胶囊、亮度/音量/缩略图拖动 HUD）
         DoubleTapSeekOverlay(ripple = seekRipple, prefs = prefs)
         SpeedRampPill(
             ramp = speedRamp,
@@ -645,7 +872,47 @@ internal fun TelegramPlayerOverlay(
                 .displayCutoutPadding()
                 .padding(top = 20.dp),
         )
-        PlayerStatusHud(hud = hudState, prefs = prefs)
+        AnimatedVisibility(
+            visible = !locked && transform.isZoomed && speedRamp == null && hudState !is PlayerHudState.ZoomLevel,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .displayCutoutPadding()
+                .padding(top = 56.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = ParkScrims.strong,
+                contentColor = ParkScrims.onScrim,
+                modifier = Modifier
+                    .heightIn(min = 36.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .clickable(role = Role.Button) {
+                        bump()
+                        onResetZoom()
+                    },
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "${formatPlaybackSpeed(transform.zoomScale)}× · ${prefs.tr("重置缩放")}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ParkScrims.onScrim,
+                    )
+                }
+            }
+        }
+        PlayerStatusHud(
+            hud = hudState,
+            prefs = prefs,
+            previewBitmap = previewBitmap,
+            videoAspectRatio = snapshot.videoAspectRatio,
+            chapters = effectiveChapters,
+            fullscreen = fullscreen,
+        )
 
         // 2. 锁屏状态仅显示轻量解锁入口
         if (locked) {
@@ -753,6 +1020,13 @@ internal fun TelegramPlayerOverlay(
                                 onClick = { bump(); onActiveSheetChange("speed") },
                             )
                         }
+                        if (!isLive && effectiveChapters.isNotEmpty()) {
+                            ControlPillButton(
+                                label = prefs.tr("章节"),
+                                contentDescription = prefs.tr("章节"),
+                                onClick = { bump(); onActiveSheetChange("chapters") },
+                            )
+                        }
                         if (options.size > 1) {
                             ControlPillButton(
                                 label = options.getOrNull(selectedLine)?.label ?: prefs.tr("清晰度"),
@@ -764,6 +1038,13 @@ internal fun TelegramPlayerOverlay(
                             ControlPillButton(
                                 label = prefs.tr("选集"),
                                 onClick = { bump(); onActiveSheetChange("episodes") },
+                            )
+                        }
+                        IconButton(onClick = { bump(); onToggleMirror() }) {
+                            Icon(
+                                painter = painterResource(R.drawable.mirror_flip),
+                                contentDescription = prefs.tr("水平镜像"),
+                                tint = if (transform.mirrored) MaterialTheme.colorScheme.primary else ParkScrims.onScrim,
                             )
                         }
                         if (canPip) {
@@ -903,6 +1184,7 @@ internal fun TelegramPlayerOverlay(
                             bufferedMs = snapshot.bufferedMs,
                             durationMs = snapshot.durationMs,
                             enabled = snapshot.durationMs > 0L,
+                            chapters = effectiveChapters,
                             onInteraction = ::bump,
                             onScrubChange = { scrub ->
                                 scrubbing = scrub != null
@@ -938,15 +1220,41 @@ internal fun TelegramPlayerOverlay(
                                 )
                             }
                         } else {
-                            Text(
-                                text = if (snapshot.durationMs > 0L) {
-                                    "${formatVideoClock(snapshot.positionMs)} / ${formatVideoClock(snapshot.durationMs)}"
-                                } else {
-                                    formatVideoClock(snapshot.positionMs)
-                                },
-                                color = ParkScrims.onScrim,
-                                style = MaterialTheme.typography.labelLarge,
-                            )
+                            val clockText = when {
+                                snapshot.durationMs <= 0L -> formatVideoClock(snapshot.positionMs)
+                                showRemainingTime -> {
+                                    val remaining = (snapshot.durationMs - snapshot.positionMs).coerceAtLeast(0L)
+                                    "${formatVideoClock(snapshot.positionMs)} / -${formatVideoClock(remaining)}"
+                                }
+                                else -> "${formatVideoClock(snapshot.positionMs)} / ${formatVideoClock(snapshot.durationMs)}"
+                            }
+                            val toggleDesc = prefs.tr("切换剩余时间")
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (snapshot.durationMs > 0L) {
+                                                showRemainingTime = !showRemainingTime
+                                                bump()
+                                            }
+                                        },
+                                        onLongClick = {
+                                            if (snapshot.isSeekable && snapshot.durationMs > 0L) {
+                                                bump()
+                                                onActiveSheetChange("jump")
+                                            }
+                                        },
+                                    )
+                                    .semantics { contentDescription = toggleDesc }
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = clockText,
+                                    color = ParkScrims.onScrim,
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            }
                         }
 
                         Spacer(Modifier.weight(1f))
@@ -959,11 +1267,15 @@ internal fun TelegramPlayerOverlay(
                             )
                         }
 
-                        val isZoomed = resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                        IconButton(onClick = { bump(); onToggleResizeMode() }) {
+                        val (aspectIcon, aspectDescKey) = when (transform.aspectMode) {
+                            VideoAspectMode.FIT -> R.drawable.aspect_fit to "适应画面"
+                            VideoAspectMode.FILL -> R.drawable.aspect_fill to "铺满屏幕"
+                            VideoAspectMode.STRETCH -> R.drawable.aspect_stretch to "拉伸填满"
+                        }
+                        IconButton(onClick = { bump(); onCycleAspectMode() }) {
                             Icon(
-                                painter = painterResource(if (isZoomed) R.drawable.aspect_fit else R.drawable.aspect_fill),
-                                contentDescription = prefs.tr(if (isZoomed) "适应画面" else "铺满屏幕"),
+                                painter = painterResource(aspectIcon),
+                                contentDescription = prefs.tr(aspectDescKey),
                                 tint = ParkScrims.onScrim,
                             )
                         }
@@ -1017,6 +1329,32 @@ internal fun TelegramPlayerOverlay(
             onSelect = { id ->
                 onActiveSheetChange(null)
                 onSelectChapter(id)
+                bump()
+            },
+            onDismiss = { onActiveSheetChange(null) },
+        )
+        "chapters" -> TimestampChaptersSheet(
+            prefs = prefs,
+            chapters = effectiveChapters,
+            positionMs = snapshot.positionMs,
+            canJump = snapshot.isSeekable && snapshot.durationMs > 0L,
+            onSelect = { targetMs ->
+                player.seekTo(targetMs)
+                onSeekCommitted()
+                onActiveSheetChange(null)
+                bump()
+            },
+            onOpenJump = { onActiveSheetChange("jump") },
+            onDismiss = { onActiveSheetChange(null) },
+        )
+        "jump" -> JumpToTimestampSheet(
+            prefs = prefs,
+            durationMs = snapshot.durationMs,
+            currentPositionMs = snapshot.positionMs,
+            onJump = { targetMs ->
+                player.seekTo(targetMs)
+                onSeekCommitted()
+                onActiveSheetChange(null)
                 bump()
             },
             onDismiss = { onActiveSheetChange(null) },
@@ -1216,6 +1554,125 @@ private fun EpisodePickerSheet(
                         onClick = { onSelect(chapter.id) },
                     )
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TimestampChaptersSheet(
+    prefs: ReaderPreferences,
+    chapters: List<VideoTimestampChapter>,
+    positionMs: Long,
+    canJump: Boolean,
+    onSelect: (Long) -> Unit,
+    onOpenJump: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val active = findActiveChapter(chapters, positionMs)
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = ParkGap.page)
+                .padding(bottom = ParkGap.xl),
+            verticalArrangement = Arrangement.spacedBy(ParkGap.s),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(prefs.tr("章节"), style = MaterialTheme.typography.titleMedium)
+                if (canJump) {
+                    TextButton(onClick = onOpenJump) {
+                        Text(prefs.tr("跳转到指定时间"))
+                    }
+                }
+            }
+            LazyColumn(modifier = Modifier.heightIn(max = 380.dp)) {
+                items(chapters, key = { it.timeMs }) { chapter ->
+                    SheetChoiceRow(
+                        label = "${formatVideoClock(chapter.timeMs)}  ${chapter.title}",
+                        selected = active?.timeMs == chapter.timeMs,
+                        onClick = { onSelect(chapter.timeMs) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun JumpToTimestampSheet(
+    prefs: ReaderPreferences,
+    durationMs: Long,
+    currentPositionMs: Long,
+    onJump: (Long) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var input by remember { mutableStateOf(formatVideoClock(currentPositionMs)) }
+    var invalid by remember { mutableStateOf(false) }
+
+    fun submit() {
+        val parsed = parseClockInput(input)
+        if (parsed == null || (durationMs > 0L && parsed > durationMs)) {
+            invalid = true
+        } else {
+            onJump(parsed.coerceIn(0L, durationMs.coerceAtLeast(0L)))
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = ParkGap.page)
+                .padding(bottom = ParkGap.xl),
+            verticalArrangement = Arrangement.spacedBy(ParkGap.m),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(prefs.tr("跳转到指定时间"), style = MaterialTheme.typography.titleMedium)
+                if (durationMs > 0L) {
+                    Text(
+                        text = formatVideoClock(durationMs),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = input,
+                onValueChange = {
+                    input = it
+                    invalid = false
+                },
+                singleLine = true,
+                isError = invalid,
+                placeholder = { Text("MM:SS / HH:MM:SS") },
+                supportingText = if (invalid) {
+                    { Text(prefs.tr("无效时间格式")) }
+                } else {
+                    null
+                },
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Ascii,
+                    imeAction = ImeAction.Go,
+                ),
+                keyboardActions = KeyboardActions(onGo = { submit() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = { submit() },
+                modifier = Modifier.align(Alignment.End),
+            ) {
+                Text(prefs.tr("跳转"))
             }
         }
     }
@@ -1466,16 +1923,18 @@ internal fun TelegramEmbeddedPlayer(
     prefs: ReaderPreferences,
     title: String,
     modifier: Modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
-    useTextureView: Boolean = false,
+    useTextureView: Boolean = true,
     allowInlineHorizontalSeek: Boolean = true,
     forceLive: Boolean = false,
     options: List<VideoLine> = emptyList(),
     selectedLine: Int = -1,
     onSelectLine: (Int) -> Unit = {},
     onSeekCommitted: () -> Unit = {},
+    description: String = "",
     underlayContent: @Composable BoxScope.() -> Unit = {},
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val audio = remember(context) { context.getSystemService(AudioManager::class.java) }
     val stream = AudioManager.STREAM_MUSIC
     fun streamVolume() = audio.getStreamVolume(stream).toFloat() / audio.getStreamMaxVolume(stream).coerceAtLeast(1)
@@ -1503,12 +1962,22 @@ internal fun TelegramEmbeddedPlayer(
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsLocked by remember { mutableStateOf(false) }
     var playbackSpeed by rememberSaveable { mutableFloatStateOf(1f) }
-    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var transform by remember { mutableStateOf(VideoTransformState()) }
     var activeSheet by remember { mutableStateOf<String?>(null) }
     var seekRipple by remember { mutableStateOf<SeekRippleState?>(null) }
     var speedRamp by remember { mutableStateOf<SpeedRampState?>(null) }
     var hudState by remember { mutableStateOf<PlayerHudState?>(null) }
+    var transientHudJob by remember { mutableStateOf<Job?>(null) }
     var dismissProgress by remember { mutableFloatStateOf(0f) }
+
+    fun showTransientOverlayHud(state: PlayerHudState, durationMs: Long = 900L) {
+        transientHudJob?.cancel()
+        hudState = state
+        transientHudJob = scope.launch {
+            delay(durationMs)
+            if (hudState == state) hudState = null
+        }
+    }
 
     val activity = context.activity()
     val configuration = LocalConfiguration.current
@@ -1544,6 +2013,7 @@ internal fun TelegramEmbeddedPlayer(
     val latestFullscreen by rememberUpdatedState(fullscreen)
     val latestSeekCommitted by rememberUpdatedState(onSeekCommitted)
     fun toggleFullscreenAuto() {
+        transform = transform.copy(zoomScale = 1f, panX = 0f, panY = 0f)
         if (latestFullscreen) {
             controlsLocked = false
             fullscreen = false
@@ -1559,24 +2029,29 @@ internal fun TelegramEmbeddedPlayer(
             override fun onSingleTap() { controlsVisible = !controlsVisible }
             override fun onSeekRipple(state: SeekRippleState?) { seekRipple = state }
             override fun onSpeedRamp(state: SpeedRampState?) { speedRamp = state }
-            override fun onHud(state: PlayerHudState?) { hudState = state }
+            override fun onHud(state: PlayerHudState?) {
+                transientHudJob?.cancel()
+                hudState = state
+            }
             override fun onDismissProgress(progress: Float) { dismissProgress = progress }
             override fun onDismissCommit() {
                 if (latestFullscreen) {
                     controlsLocked = false
+                    transform = transform.copy(zoomScale = 1f, panX = 0f, panY = 0f)
                     fullscreen = false
                 }
             }
-            override fun onResizeModeChanged(resizeMode: Int) { applyResize(resizeMode) }
+            override fun onTransformChanged(transform: VideoTransformState) { applyTransform(transform) }
             override fun onToggleFullscreen() { toggleFullscreenAuto() }
             override fun onExitFullscreen() {
                 if (latestFullscreen) {
                     controlsLocked = false
+                    transform = transform.copy(zoomScale = 1f, panX = 0f, panY = 0f)
                     fullscreen = false
                 }
             }
             override fun onSeekCommit() { latestSeekCommitted() }
-            private fun applyResize(mode: Int) { resizeMode = mode }
+            private fun applyTransform(state: VideoTransformState) { transform = state }
         }
     }
 
@@ -1609,7 +2084,7 @@ internal fun TelegramEmbeddedPlayer(
                     it.gesturesLocked = controlsLocked
                     it.allowHorizontalSeekDrag = fullscreen || allowInlineHorizontalSeek
                     it.forceLive = forceLive
-                    it.updateResizeMode(resizeMode)
+                    it.updateTransform(transform)
                 },
                 onRelease = { it.detach() },
                 modifier = Modifier.fillMaxSize(),
@@ -1624,7 +2099,7 @@ internal fun TelegramEmbeddedPlayer(
                 controlsVisible = controlsVisible,
                 locked = controlsLocked,
                 playbackSpeed = playbackSpeed,
-                resizeMode = resizeMode,
+                transform = transform,
                 muted = volume <= 0f,
                 activeSheet = activeSheet,
                 canPip = false,
@@ -1638,6 +2113,7 @@ internal fun TelegramEmbeddedPlayer(
                 onOpenQueue = null,
                 onBack = {
                     controlsLocked = false
+                    transform = transform.copy(zoomScale = 1f, panX = 0f, panY = 0f)
                     fullscreen = false
                 },
                 onControlsVisibilityChange = { controlsVisible = it },
@@ -1646,12 +2122,19 @@ internal fun TelegramEmbeddedPlayer(
                     playbackSpeed = speed
                     player.setPlaybackSpeed(speed)
                 },
-                onToggleResizeMode = {
-                    resizeMode = if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
-                        AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    } else {
-                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    }
+                onCycleAspectMode = {
+                    val nextMode = transform.aspectMode.next()
+                    transform = transform.copy(aspectMode = nextMode, zoomScale = 1f, panX = 0f, panY = 0f)
+                    showTransientOverlayHud(PlayerHudState.AspectMode(nextMode))
+                },
+                onToggleMirror = {
+                    val nextMirrored = !transform.mirrored
+                    transform = transform.copy(mirrored = nextMirrored)
+                    showTransientOverlayHud(PlayerHudState.Mirror(nextMirrored))
+                },
+                onResetZoom = {
+                    transform = transform.copy(zoomScale = 1f, panX = 0f, panY = 0f)
+                    showTransientOverlayHud(PlayerHudState.ZoomLevel(1f))
                 },
                 onToggleMute = ::mute,
                 onTogglePortraitLandscape = { portraitFullscreen = !portraitFullscreen },
@@ -1666,6 +2149,7 @@ internal fun TelegramEmbeddedPlayer(
                 speedRamp = speedRamp,
                 hudState = hudState,
                 forceLive = forceLive,
+                description = description,
             )
         }
     }
@@ -1673,7 +2157,12 @@ internal fun TelegramEmbeddedPlayer(
     if (fullscreen) {
         Dialog(
             onDismissRequest = {
-                if (controlsLocked) controlsVisible = true else fullscreen = false
+                if (controlsLocked) {
+                    controlsVisible = true
+                } else {
+                    transform = transform.copy(zoomScale = 1f, panX = 0f, panY = 0f)
+                    fullscreen = false
+                }
             },
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
         ) {

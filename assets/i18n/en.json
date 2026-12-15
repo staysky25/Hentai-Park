@@ -2240,5 +2240,11 @@
   "重播": "Replay",
   "取消静音": "Unmute",
   "静音": "Mute",
-  "进入全屏": "Fullscreen"
+  "进入全屏": "Fullscreen",
+  "拉伸填满": "Stretch to fill",
+  "水平镜像": "Mirror horizontally",
+  "已取消镜像": "Mirror off",
+  "切换剩余时间": "Toggle remaining time",
+  "跳转到指定时间": "Jump to timestamp",
+  "无效时间格式": "Invalid time format"
 }

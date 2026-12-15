@@ -44,6 +44,35 @@ internal data class SpeedRampState(
     val progress: Float,
 )
 
+internal enum class VideoAspectMode {
+    FIT,
+    FILL,
+    STRETCH;
+
+    fun next(): VideoAspectMode = when (this) {
+        FIT -> FILL
+        FILL -> STRETCH
+        STRETCH -> FIT
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun toResizeMode(): Int = when (this) {
+        FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+    }
+}
+
+internal data class VideoTransformState(
+    val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
+    val zoomScale: Float = 1f,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val mirrored: Boolean = false,
+) {
+    val isZoomed: Boolean get() = zoomScale > 1.02f
+}
+
 internal sealed interface PlayerHudState {
     data class Brightness(val percent: Int) : PlayerHudState
     data class Volume(val percent: Int) : PlayerHudState
@@ -52,8 +81,12 @@ internal sealed interface PlayerHudState {
         val deltaMs: Long,
         val durationMs: Long,
         val speedLabel: String? = null,
+        val fromSeekBar: Boolean = false,
+        val anchorXFraction: Float = 0.5f,
     ) : PlayerHudState
-    data class ZoomMode(val filled: Boolean) : PlayerHudState
+    data class AspectMode(val mode: VideoAspectMode) : PlayerHudState
+    data class ZoomLevel(val scale: Float) : PlayerHudState
+    data class Mirror(val mirrored: Boolean) : PlayerHudState
     data class PlayToggle(val playing: Boolean) : PlayerHudState
 }
 
@@ -64,7 +97,7 @@ internal interface VideoStageCallbacks {
     fun onHud(state: PlayerHudState?)
     fun onDismissProgress(progress: Float)
     fun onDismissCommit()
-    fun onResizeModeChanged(resizeMode: Int)
+    fun onTransformChanged(transform: VideoTransformState)
     fun onToggleFullscreen()
     fun onExitFullscreen()
     fun onSeekCommit() {}
@@ -78,7 +111,7 @@ internal class VideoStage(
     val changeVolume: (Float) -> Unit,
     val mute: () -> Unit,
     var callbacks: VideoStageCallbacks,
-    useTextureView: Boolean = false,
+    useTextureView: Boolean = true,
 ) : FrameLayout(context) {
 
     private val display: PlayerView = (if (useTextureView) {
@@ -101,10 +134,51 @@ internal class VideoStage(
     private fun canBoost(): Boolean =
         !forceLive && playback.currentMediaItem != null && !playback.isCurrentMediaItemLive
 
-    fun updateResizeMode(mode: Int) {
+    private var transformState = VideoTransformState()
+
+    fun updateTransform(state: VideoTransformState) {
+        val clamped = clampTransform(state)
+        if (clamped != transformState || display.resizeMode != clamped.aspectMode.toResizeMode()) {
+            transformState = clamped
+            applyDisplayTransform()
+        }
+    }
+
+    private fun clampTransform(state: VideoTransformState): VideoTransformState {
+        val scale = state.zoomScale.coerceIn(1f, 4f)
+        if (scale <= 1.02f || width <= 0 || height <= 0) {
+            return if (scale <= 1.02f) state.copy(zoomScale = 1f, panX = 0f, panY = 0f)
+            else state.copy(zoomScale = scale)
+        }
+        val maxPanX = width * (scale - 1f) * 0.5f
+        val maxPanY = height * (scale - 1f) * 0.5f
+        return state.copy(
+            zoomScale = scale,
+            panX = state.panX.coerceIn(-maxPanX, maxPanX),
+            panY = state.panY.coerceIn(-maxPanY, maxPanY),
+        )
+    }
+
+    private fun applyDisplayTransform() {
+        val mode = transformState.aspectMode.toResizeMode()
         if (display.resizeMode != mode) {
             display.resizeMode = mode
         }
+        if (width > 0 && height > 0) {
+            display.pivotX = width * 0.5f
+            display.pivotY = height * 0.5f
+        }
+        val s = transformState.zoomScale
+        display.scaleX = if (transformState.mirrored) -s else s
+        display.scaleY = s
+        display.translationX = transformState.panX
+        display.translationY = transformState.panY
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        transformState = clampTransform(transformState)
+        applyDisplayTransform()
     }
 
     private val window = context.activity()?.window
@@ -146,14 +220,17 @@ internal class VideoStage(
     private val touchSlop = 12f * density
     private val doubleTapSlop = ViewConfiguration.get(context).scaledDoubleTapSlop.toFloat()
 
-    private enum class Drag { SEEK, BRIGHTNESS, VOLUME, DISMISS }
+    private enum class Drag { SEEK, BRIGHTNESS, VOLUME, DISMISS, PAN }
 
     private var drag: Drag? = null
     private var enabledStart = false
     private var pinchActive = false
-    private var pinchScale = 1f
+    private var lastFocusX = 0f
+    private var lastFocusY = 0f
     private var x0 = 0f
     private var y0 = 0f
+    private var lastMoveX = 0f
+    private var lastMoveY = 0f
     private var startTime = 0L
     private var startBrightness = 1f
     private var startVolume = 1f
@@ -206,9 +283,11 @@ internal class VideoStage(
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
                 if (gesturesLocked) return false
                 pinchActive = true
-                pinchScale = 1f
+                lastFocusX = detector.focusX
+                lastFocusY = detector.focusY
                 removeCallbacks(boostRunnable)
                 removeCallbacks(singleTapRunnable)
+                removeCallbacks(clearHudRunnable)
                 endBoost()
                 drag = null
                 return true
@@ -216,26 +295,58 @@ internal class VideoStage(
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 if (gesturesLocked) return false
-                pinchScale *= detector.scaleFactor
-                if (pinchScale > 1.15f && display.resizeMode != AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
-                    display.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    callbacks.onResizeModeChanged(AspectRatioFrameLayout.RESIZE_MODE_ZOOM)
-                    showTransientHud(PlayerHudState.ZoomMode(filled = true))
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    pinchScale = 1f
-                } else if (pinchScale < 0.85f && display.resizeMode != AspectRatioFrameLayout.RESIZE_MODE_FIT) {
-                    display.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    callbacks.onResizeModeChanged(AspectRatioFrameLayout.RESIZE_MODE_FIT)
-                    showTransientHud(PlayerHudState.ZoomMode(filled = false))
-                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    pinchScale = 1f
-                }
+                val oldScale = transformState.zoomScale
+                val newScale = (oldScale * detector.scaleFactor).coerceIn(1f, 4f)
+                val factor = if (oldScale > 0f) newScale / oldScale else 1f
+                val fx = detector.focusX
+                val fy = detector.focusY
+                val cx = width * 0.5f
+                val cy = height * 0.5f
+                val focusDx = fx - lastFocusX
+                val focusDy = fy - lastFocusY
+                lastFocusX = fx
+                lastFocusY = fy
+                val rawPanX = transformState.panX * factor + (fx - cx) * (1f - factor) + focusDx
+                val rawPanY = transformState.panY * factor + (fy - cy) * (1f - factor) + focusDy
+                val updated = clampTransform(
+                    transformState.copy(
+                        zoomScale = newScale,
+                        panX = rawPanX,
+                        panY = rawPanY,
+                    ),
+                )
+                transformState = updated
+                applyDisplayTransform()
+                callbacks.onTransformChanged(updated)
+                removeCallbacks(clearHudRunnable)
+                callbacks.onHud(PlayerHudState.ZoomLevel(updated.zoomScale))
                 return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                finishPinchGesture()
             }
         },
     )
 
+    private fun finishPinchGesture() {
+        if (transformState.zoomScale <= 1.04f) {
+            if (transformState.zoomScale != 1f || transformState.panX != 0f || transformState.panY != 0f) {
+                transformState = transformState.copy(zoomScale = 1f, panX = 0f, panY = 0f)
+                applyDisplayTransform()
+                callbacks.onTransformChanged(transformState)
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+            showTransientHud(PlayerHudState.ZoomLevel(1f))
+        } else {
+            removeCallbacks(clearHudRunnable)
+            postDelayed(clearHudRunnable, 750L)
+        }
+    }
+
     init {
+        clipChildren = true
+        clipToPadding = true
         addView(display, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
@@ -385,6 +496,7 @@ internal class VideoStage(
         if (pinchActive) {
             if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
                 pinchActive = false
+                finishPinchGesture()
                 parent?.requestDisallowInterceptTouchEvent(false)
             }
             return true
@@ -394,6 +506,8 @@ internal class VideoStage(
             MotionEvent.ACTION_DOWN -> {
                 x0 = event.x
                 y0 = event.y
+                lastMoveX = event.x
+                lastMoveY = event.y
                 drag = null
                 enabledStart = y0 >= 16f * density && y0 < height - 24f * density
                 startTime = playback.currentPosition.coerceAtLeast(0L)
@@ -430,10 +544,15 @@ internal class VideoStage(
 
                     val dx = event.x - x0
                     val dy = event.y - y0
+                    val stepDx = event.x - lastMoveX
+                    val stepDy = event.y - lastMoveY
+                    lastMoveX = event.x
+                    lastMoveY = event.y
                     if (drag == null && hypot(dx, dy) >= touchSlop) {
                         removeCallbacks(boostRunnable)
                         removeCallbacks(singleTapRunnable)
                         drag = when {
+                            transformState.isZoomed -> Drag.PAN
                             allowHorizontalSeekDrag && abs(dx) > abs(dy) && canSeek() -> Drag.SEEK
                             abs(dy) >= abs(dx) && x0 < width / 3f -> Drag.BRIGHTNESS
                             abs(dy) >= abs(dx) && x0 > width * 2f / 3f -> Drag.VOLUME
@@ -447,6 +566,17 @@ internal class VideoStage(
                     }
 
                     when (drag) {
+                        Drag.PAN -> {
+                            val updated = clampTransform(
+                                transformState.copy(
+                                    panX = transformState.panX + stepDx,
+                                    panY = transformState.panY + stepDy,
+                                ),
+                            )
+                            transformState = updated
+                            applyDisplayTransform()
+                            callbacks.onTransformChanged(updated)
+                        }
                         Drag.SEEK -> {
                             removeCallbacks(clearHudRunnable)
                             val duration = playback.duration.coerceAtLeast(0L)
@@ -506,6 +636,7 @@ internal class VideoStage(
                                 callbacks.onDismissProgress(0f)
                             }
                         }
+                        Drag.PAN -> Unit
                     }
                     return true
                 }

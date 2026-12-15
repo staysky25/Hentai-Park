@@ -2240,5 +2240,11 @@
   "重播": "Volver a reproducir",
   "取消静音": "Activar sonido",
   "静音": "Silenciar",
-  "进入全屏": "Pantalla completa"
+  "进入全屏": "Pantalla completa",
+  "拉伸填满": "Estirar",
+  "水平镜像": "Reflejar horizontalmente",
+  "已取消镜像": "Reflejo desactivado",
+  "切换剩余时间": "Alternar tiempo restante",
+  "跳转到指定时间": "Ir al instante",
+  "无效时间格式": "Formato de tiempo no válido"
 }
