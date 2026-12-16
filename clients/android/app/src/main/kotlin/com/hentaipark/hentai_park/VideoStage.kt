@@ -381,7 +381,7 @@ internal class VideoStage(
         } else {
             accumulateAnchorMs
         }
-        val nextSeconds = accumulatedSeconds + 10
+        val nextSeconds = accumulatedSeconds + 15
         val signedDeltaMs = (if (direction == SeekDirection.FORWARD) 1L else -1L) * nextSeconds * 1000L
         val targetPos = (basePos + signedDeltaMs).coerceIn(0L, duration)
         accumulateDirection = direction
@@ -403,6 +403,28 @@ internal class VideoStage(
         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         removeCallbacks(clearRippleRunnable)
         postDelayed(clearRippleRunnable, ACCUMULATE_WINDOW_MS)
+    }
+
+    private fun toggleDoubleTapZoom(tapX: Float, tapY: Float) {
+        val next = if (transformState.isZoomed) {
+            transformState.copy(zoomScale = 1f, panX = 0f, panY = 0f)
+        } else {
+            val targetScale = 2f
+            val rawPanX = (width * 0.5f - tapX) * (targetScale - 1f)
+            val rawPanY = (height * 0.5f - tapY) * (targetScale - 1f)
+            clampTransform(
+                transformState.copy(
+                    zoomScale = targetScale,
+                    panX = rawPanX,
+                    panY = rawPanY,
+                ),
+            )
+        }
+        transformState = next
+        applyDisplayTransform()
+        callbacks.onTransformChanged(next)
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        showTransientHud(PlayerHudState.ZoomLevel(next.zoomScale), 750L)
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
@@ -678,9 +700,7 @@ internal class VideoStage(
                                 triggerSeekStep(tapZoneDirection, xFrac, yFrac, resetAccumulator = true)
                             }
                             else -> {
-                                val willPlay = !playback.playWhenReady
-                                if (willPlay) playback.play() else playback.pause()
-                                showTransientHud(PlayerHudState.PlayToggle(willPlay), 650L)
+                                toggleDoubleTapZoom(x0, y0)
                             }
                         }
                         return true

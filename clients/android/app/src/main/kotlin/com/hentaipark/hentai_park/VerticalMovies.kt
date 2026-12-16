@@ -1,6 +1,7 @@
 package com.hentaipark.hentai_park
 
 import android.content.Context
+import android.view.LayoutInflater
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -14,6 +15,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -288,6 +290,8 @@ internal fun VerticalMovies(store:ProgressStore, source:String, clips:List<Movie
     var seekRipple by remember { mutableStateOf<SeekRippleState?>(null) }
     var speedRamp by remember { mutableStateOf<SpeedRampState?>(null) }
     var hudState by remember { mutableStateOf<PlayerHudState?>(null) }
+    var zoomScale by remember(current.identity) { mutableFloatStateOf(1f) }
+    var zoomHudJob by remember { mutableStateOf<Job?>(null) }
     LaunchedEffect(current.identity) {
         seekRipple = null
         speedRamp = null
@@ -366,8 +370,22 @@ internal fun VerticalMovies(store:ProgressStore, source:String, clips:List<Movie
                 val clip=feed[index]
                 val player=slots[clip.identity]?.player
                 Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
-                    if(player!=null)AndroidView(factory={PlayerView(it).apply {useController=false}},update={it.player=player},
-                        onRelease={it.player=null},modifier=Modifier.fillMaxSize())
+                    if (player != null) AndroidView(
+                        factory = {
+                            (LayoutInflater.from(it).inflate(R.layout.offline_player, null) as PlayerView).apply {
+                                useController = false
+                            }
+                        },
+                        update = { it.player = player },
+                        onRelease = { it.player = null },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val s = if (index == pager.settledPage) zoomScale else 1f
+                                scaleX = s
+                                scaleY = s
+                            },
+                    )
                     if(index==pager.settledPage && active?.ready!=true && active?.failed!=true)CircularProgressIndicator()
                     Box(
                         Modifier
@@ -377,8 +395,22 @@ internal fun VerticalMovies(store:ProgressStore, source:String, clips:List<Movie
                                 onSingleTap = { clean = !clean },
                                 onSeekRipple = { seekRipple = it },
                                 onSpeedRamp = { speedRamp = it },
-                                onHud = { hudState = it },
+                                onHud = {
+                                    zoomHudJob?.cancel()
+                                    hudState = it
+                                },
                                 onSeekCommit = { slots[clip.identity]?.save() },
+                                onCenterDoubleTap = {
+                                    val next = if (zoomScale > 1.02f) 1f else 2f
+                                    zoomScale = next
+                                    val nextHud = PlayerHudState.ZoomLevel(next)
+                                    zoomHudJob?.cancel()
+                                    hudState = nextHud
+                                    zoomHudJob = scope.launch {
+                                        delay(750L)
+                                        if (hudState == nextHud) hudState = null
+                                    }
+                                },
                             ),
                     )
                 }

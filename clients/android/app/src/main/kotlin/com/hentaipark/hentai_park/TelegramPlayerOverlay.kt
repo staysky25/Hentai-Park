@@ -1718,6 +1718,7 @@ internal fun Modifier.telegramShortVideoGestures(
     onSpeedRamp: (SpeedRampState?) -> Unit,
     onHud: (PlayerHudState?) -> Unit,
     onSeekCommit: () -> Unit,
+    onCenterDoubleTap: () -> Unit = {},
 ): Modifier = composed {
     val view = LocalView.current
     val density = LocalDensity.current.density
@@ -1728,6 +1729,7 @@ internal fun Modifier.telegramShortVideoGestures(
     val speedRampCallback by rememberUpdatedState(onSpeedRamp)
     val hudCallback by rememberUpdatedState(onHud)
     val seekCommitCallback by rememberUpdatedState(onSeekCommit)
+    val centerDoubleTapCallback by rememberUpdatedState(onCenterDoubleTap)
 
     var widthPx by remember { mutableIntStateOf(1) }
     var heightPx by remember { mutableIntStateOf(1) }
@@ -1819,7 +1821,7 @@ internal fun Modifier.telegramShortVideoGestures(
                                     } else {
                                         state.accumulateAnchorMs
                                     }
-                                    val nextSeconds = state.accumulatedSeconds + 10
+                                    val nextSeconds = state.accumulatedSeconds + 15
                                     val signedDeltaMs = (if (dir == SeekDirection.FORWARD) 1L else -1L) * nextSeconds * 1000L
                                     val target = (anchor + signedDeltaMs).coerceIn(0L, duration)
                                     state.accumulateDir = dir
@@ -1859,15 +1861,9 @@ internal fun Modifier.telegramShortVideoGestures(
                                     state.lastTapAt = 0L
                                     if (zoneDir != null && p?.isCurrentMediaItemSeekable == true) {
                                         applySeek(zoneDir, reset = true)
-                                    } else if (p != null) {
-                                        val willPlay = !p.playWhenReady
-                                        if (willPlay) p.play() else p.pause()
-                                        state.clearHudJob?.cancel()
-                                        hudCallback(PlayerHudState.PlayToggle(willPlay))
-                                        state.clearHudJob = scope.launch {
-                                            delay(650L)
-                                            hudCallback(null)
-                                        }
+                                    } else {
+                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        centerDoubleTapCallback()
                                     }
                                     break
                                 }

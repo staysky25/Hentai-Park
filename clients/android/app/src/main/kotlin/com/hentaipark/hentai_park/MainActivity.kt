@@ -693,8 +693,8 @@ internal class PipHostController(private val activity: ComponentActivity) {
     internal fun handleAction(controlType: Int) {
         when (controlType) {
             PIP_CONTROL_PLAY_PAUSE -> onTogglePlay?.invoke()
-            PIP_CONTROL_REWIND -> onSeekBy?.invoke(-10_000L)
-            PIP_CONTROL_FORWARD -> onSeekBy?.invoke(10_000L)
+            PIP_CONTROL_REWIND -> onSeekBy?.invoke(-15_000L)
+            PIP_CONTROL_FORWARD -> onSeekBy?.invoke(15_000L)
         }
     }
 
