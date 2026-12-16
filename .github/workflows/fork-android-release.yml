@@ -1,28 +1,38 @@
 name: Sync & Build Telegram-Player APK
 
 on:
+  schedule:
+    - cron: '20 20 * * *'
   workflow_dispatch:
     inputs:
       sync_upstream:
-        description: 同步官方上游 twobirdsfly/Hentai-Park main 分支（rebase）
+        description: 同步官方上游 twobirdsfly/Hentai-Park main 分支（merge）
         type: boolean
         default: true
       version_override:
-        description: 指定发布版本号（如 0.17.2，留空则自动递增）
+        description: 指定发布版本号（如 0.17.4，留空则自动递增）
         type: string
         default: ''
       release_notes_zh:
-        description: 自定义中文更新说明（单行）
+        description: 自定义中文更新说明（留空则自动汇总官方更新内容）
         type: string
-        default: '同步官方最新更新，保留自用 Telegram 风格播放器。'
+        default: ''
 
 permissions:
   contents: write
 
+concurrency:
+  group: fork-android-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build-and-release:
+  check-and-sync:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 10
+    outputs:
+      should_build: ${{ steps.sync.outputs.should_build }}
+      branch: ${{ steps.sync.outputs.branch }}
+      notes_zh: ${{ steps.sync.outputs.notes_zh }}
     defaults:
       run:
         shell: bash
@@ -33,23 +43,141 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Configure Git & optional upstream sync
+      - name: Check upstream changes & merge
+        id: sync
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SYNC: ${{ inputs.sync_upstream }}
+          INPUT_NOTES: ${{ inputs.release_notes_zh }}
         run: |
           git config user.name "${GITHUB_ACTOR}"
           git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
           BRANCH="${GITHUB_REF_NAME}"
-          echo "BRANCH=$BRANCH" >> "$GITHUB_ENV"
-          if [ "${{ inputs.sync_upstream }}" = "true" ]; then
+
+          SYNC_UPSTREAM="true"
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            SYNC_UPSTREAM="${INPUT_SYNC:-true}"
+          fi
+
+          SHOULD_BUILD="false"
+          NOTES_ZH="${INPUT_NOTES}"
+
+          if [ "$SYNC_UPSTREAM" = "true" ]; then
             git fetch https://github.com/twobirdsfly/Hentai-Park.git main:refs/remotes/upstream/main
-            if ! git merge-base --is-ancestor upstream/main HEAD; then
-              if ! git rebase upstream/main; then
-                git rebase --abort || true
-                echo "::error::同步官方上游发生代码冲突，请在本地执行 git rebase upstream/main 解决后再触发。"
+            if git merge-base --is-ancestor upstream/main HEAD; then
+              echo "No new commits on upstream/main."
+              if [ "$EVENT_NAME" = "schedule" ]; then
+                SHOULD_BUILD="false"
+              else
+                SHOULD_BUILD="true"
+              fi
+            else
+              BASE="$(git merge-base HEAD upstream/main)"
+              CHANGED_FILES="$(git diff --name-only "$BASE..upstream/main")"
+              ANDROID_CHANGED="false"
+              if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(clients/android/|native/|assets/|pubspec\.yaml|pubspec\.lock|Cargo\.toml|Cargo\.lock|tools/build_android_core\.py|tools/park-bindgen/|clients/web/scripts/build-polyfills\.mjs|clients/web/packages/domain-model/src/block-vocabulary\.json)'; then
+                ANDROID_CHANGED="true"
+              fi
+
+              if [ -z "$(printf '%s' "$NOTES_ZH" | tr -d '[:space:]')" ]; then
+                UPSTREAM_LOG="$(git log --no-merges --max-count=5 --format='- %s' "$BASE..upstream/main" || true)"
+                if [ -n "$UPSTREAM_LOG" ]; then
+                  printf -v NOTES_ZH '%s\n%s' '同步官方最新更新（保留 Telegram 风格播放器）：' "$UPSTREAM_LOG"
+                fi
+              fi
+
+              git merge --no-commit --no-ff upstream/main || true
+
+              # Keep fork workflow definitions unchanged so default GITHUB_TOKEN can push cleanly.
+              git rm -rf --ignore-unmatch .github/workflows >/dev/null 2>&1 || true
+              git checkout HEAD -- .github/workflows
+
+              if git diff --name-only --diff-filter=U | grep -qx 'pubspec.yaml'; then
+                node --input-type=module <<'NODE'
+          import { execSync } from 'node:child_process';
+          import { writeFileSync } from 'node:fs';
+
+          const headText = execSync('git show HEAD:pubspec.yaml', { encoding: 'utf8' });
+          const mergeText = execSync('git show MERGE_HEAD:pubspec.yaml', { encoding: 'utf8' });
+          const parseVer = (txt) => {
+            const m = txt.match(/^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)\s*$/m);
+            if (!m) throw new Error('Unable to parse version from pubspec.yaml');
+            return { parts: [Number(m[1]), Number(m[2]), Number(m[3])], build: Number(m[4]) };
+          };
+          const cmp = (a, b) => {
+            for (let i = 0; i < 3; i++) {
+              if (a[i] !== b[i]) return a[i] - b[i];
+            }
+            return 0;
+          };
+          const hv = parseVer(headText);
+          const mv = parseVer(mergeText);
+          const bestParts = cmp(hv.parts, mv.parts) >= 0 ? hv.parts : mv.parts;
+          const bestBuild = Math.max(hv.build, mv.build);
+          const resolved = `${bestParts.join('.')}+${bestBuild}`;
+          const nextText = headText.replace(/^version:\s*[^\r\n]+/m, `version: ${resolved}`);
+          writeFileSync('pubspec.yaml', nextText, 'utf8');
+          console.log(`Auto-resolved pubspec.yaml version to ${resolved}`);
+          NODE
+                git add pubspec.yaml
+              fi
+
+              CONFLICTS="$(git diff --name-only --diff-filter=U)"
+              if [ -n "$CONFLICTS" ]; then
+                git merge --abort || true
+                echo "::error::同步官方上游发生代码冲突，请手动解决以下文件后提交：${CONFLICTS}"
                 exit 1
               fi
-              git push --force-with-lease origin "HEAD:$BRANCH"
+
+              if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+                git commit -m "chore(sync): merge upstream twobirdsfly/Hentai-Park main"
+                git push origin "HEAD:$BRANCH"
+              fi
+
+              if [ "$EVENT_NAME" != "schedule" ] || [ "$ANDROID_CHANGED" = "true" ]; then
+                SHOULD_BUILD="true"
+              else
+                echo "Upstream changes did not affect Android/core build inputs; skipping APK build."
+                SHOULD_BUILD="false"
+              fi
             fi
+          else
+            SHOULD_BUILD="true"
           fi
+
+          if [ -z "$(printf '%s' "$NOTES_ZH" | tr -d '[:space:]')" ]; then
+            NOTES_ZH="- 同步官方最新更新，保留自用 Telegram 风格播放器。"
+          fi
+
+          {
+            echo "should_build=$SHOULD_BUILD"
+            echo "branch=$BRANCH"
+            echo "notes_zh<<EOF_NOTES"
+            printf '%s\n' "$NOTES_ZH"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+  build-and-release:
+    needs: check-and-sync
+    if: ${{ needs.check-and-sync.outputs.should_build == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-and-sync.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure Git
+        run: |
+          git config user.name "${GITHUB_ACTOR}"
+          git config user.email "${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com"
+          echo "BRANCH=${{ needs.check-and-sync.outputs.branch }}" >> "$GITHUB_ENV"
 
       - name: Resolve version & bump pubspec if needed
         id: meta
@@ -62,24 +190,40 @@ jobs:
 
           const pubspecPath = 'pubspec.yaml';
           let pubspec = readFileSync(pubspecPath, 'utf8');
-          const match = pubspec.match(/^version:\s*([^+\s]+)\+(\d+)\s*$/m);
+          const match = pubspec.match(/^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)\s*$/m);
           if (!match) throw new Error('Unable to parse version from pubspec.yaml');
 
-          let version = match[1];
-          let build = Number(match[2]);
+          let parts = [Number(match[1]), Number(match[2]), Number(match[3])];
+          let version = parts.join('.');
+          let build = Number(match[4]);
           const override = (process.env.VERSION_OVERRIDE || '').trim().replace(/^v/, '');
 
-          const tagExists = (v) => {
-            const out = execSync(`git ls-remote --tags origin "refs/tags/v${v}"`, { encoding: 'utf8' }).trim();
-            return out.length > 0;
+          const cmpSemver = (a, b) => {
+            const pa = a.split('.').map(Number);
+            const pb = b.split('.').map(Number);
+            for (let i = 0; i < 3; i++) {
+              if (pa[i] !== pb[i]) return pa[i] - pb[i];
+            }
+            return 0;
           };
+
+          const remoteTagsRaw = execSync('git ls-remote --tags origin', { encoding: 'utf8' });
+          const existingTags = new Set();
+          let maxTag = null;
+          for (const line of remoteTagsRaw.split(/\r?\n/)) {
+            const m = line.match(/refs\/tags\/v(\d+\.\d+\.\d+)$/);
+            if (m) {
+              existingTags.add(m[1]);
+              if (!maxTag || cmpSemver(m[1], maxTag) > 0) maxTag = m[1];
+            }
+          }
 
           let changed = false;
           if (override) {
             if (!/^\d+\.\d+\.\d+$/.test(override)) {
               throw new Error(`Invalid version_override: ${override}`);
             }
-            if (tagExists(override)) {
+            if (existingTags.has(override)) {
               throw new Error(`Tag v${override} already exists on origin`);
             }
             if (override !== version) {
@@ -88,8 +232,14 @@ jobs:
               changed = true;
             }
           } else {
-            while (tagExists(version)) {
-              const parts = version.split('.').map(Number);
+            if (maxTag && cmpSemver(version, maxTag) < 0) {
+              parts = maxTag.split('.').map(Number);
+              version = parts.join('.');
+              build += 1;
+              changed = true;
+            }
+            while (existingTags.has(version)) {
+              parts = version.split('.').map(Number);
               parts[2] += 1;
               version = parts.join('.');
               build += 1;
@@ -102,7 +252,7 @@ jobs:
             writeFileSync(pubspecPath, pubspec, 'utf8');
             execSync('git add pubspec.yaml', { stdio: 'inherit' });
             execSync(`git commit -m "chore(release): bump version to v${version}+${build}"`, { stdio: 'inherit' });
-            execSync(`git push --force-with-lease origin "HEAD:${process.env.BRANCH}"`, { stdio: 'inherit' });
+            execSync(`git push origin "HEAD:${process.env.BRANCH}"`, { stdio: 'inherit' });
           }
 
           appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\nbuild_number=${build}\n`);
@@ -165,7 +315,7 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
-          NOTES_ZH: ${{ inputs.release_notes_zh }}
+          NOTES_ZH: ${{ needs.check-and-sync.outputs.notes_zh }}
         run: |
           mkdir -p test/release
           RAW_APK="$(find clients/android/app/build/outputs/apk/release -name '*.apk' | head -1)"
@@ -183,7 +333,15 @@ jobs:
 
           version = os.environ["VERSION"]
           build_number = os.environ["BUILD_NUMBER"]
-          notes_zh = os.environ.get("NOTES_ZH", "").strip()
+          raw_notes = os.environ.get("NOTES_ZH", "").strip()
+          lines = []
+          for line in raw_notes.splitlines():
+              s = line.strip()
+              if not s:
+                  continue
+              lines.append(s if s.startswith("- ") else f"- {s}")
+          notes_block = "\n".join(lines) if lines else "- 同步官方最新更新，保留自用 Telegram 风格播放器。"
+
           out_name = f"HentaiPark-{version}-{build_number}-android-arm64-v8a.apk"
           out_path = f"test/release/{out_name}"
           tag = f"v{version}"
@@ -192,7 +350,7 @@ jobs:
           notes = (
               "## 中文\n\n"
               "### 新功能\n"
-              f"- {notes_zh}\n\n"
+              f"{notes_block}\n\n"
               "## English\n\n"
               "### New\n"
               "- Synced with upstream and kept custom Telegram-style video player.\n"
