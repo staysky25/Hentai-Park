@@ -1116,13 +1116,6 @@ class MainActivity : ComponentActivity() {
         pipHost.inPictureInPicture = isInPictureInPictureMode
     }
 
-    override fun onDestroy() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            runCatching { unregisterReceiver(pipReceiver) }
-        }
-        super.onDestroy()
-    }
-
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean("credentialPending", authPending)
@@ -1143,6 +1136,9 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { unregisterReceiver(pipReceiver) }
+        }
         VoicePlaybackService.stopAll(applicationContext)
         super.onDestroy()
     }

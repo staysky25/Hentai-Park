@@ -1605,6 +1605,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     val audio=remember(context) { context.getSystemService(android.media.AudioManager::class.java) }
     val stream=android.media.AudioManager.STREAM_MUSIC
     fun streamVolume()=audio.getStreamVolume(stream).toFloat()/audio.getStreamMaxVolume(stream).coerceAtLeast(1)
+    var volume by remember { mutableFloatStateOf(streamVolume()) }
     var unmutedVolume by rememberSaveable { mutableFloatStateOf(1f) }
     fun changeVolume(level:Float) {
         val max=audio.getStreamMaxVolume(stream)

@@ -22,12 +22,6 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-internal tailrec fun Context.activity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.activity()
-    else -> null
-}
-
 internal enum class SeekDirection { REWIND, FORWARD }
 
 internal data class SeekRippleState(
