@@ -114,6 +114,8 @@ Park.register({
 
 처음에는 최대 20건을 표시합니다. 나머지는 `reverseSearchMore(continuation)`으로 불러오며 이어받기 데이터는 해당 검색 동안 메모리에만 둡니다. 브라우저로 업로드하면 `reverseSearchResult(page)`가 같은 세션의 결과를 읽습니다. 선언한 도메인의 HTTPS 및 443 포트만 허용됩니다. 업로드 이미지, 응답, 인증 정보는 저장하거나 로그에 남기지 마세요.
 
+Android와 Windows는 두 번째 인수로 `{batchSize: 20}`을 전달할 수 있습니다. 원래 순서대로 누적된 `{matches, continuation}`을 반환하고, 마지막 묶음이거나 두 번째 인수가 없으면 전체 배열을 반환합니다. 서비스가 제공한 리디렉션 링크는 `indirect: true`로 표시합니다. 최종 주소는 확인되지 않았습니다.
+
 ```js
 return { browser: {
   url: 'https://example.org/',
@@ -216,18 +218,16 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 
   자동 폴백은 `followRedirects: false`, `connectAddress`, 원인이 분류되지 않은 네트워크 오류에는 적용하지 않습니다. 본문 없는 브라우저 GET / HEAD는 일반 시도는 최대 세 번이며 인증 후 추가 재전송은 최대 한 번입니다. 연결 장애 또는 HTTP 408, 500, 502, 503, 504만 재시도합니다. 429와 시간 초과는 재전송하지 않습니다. 인증 페이지 이동은 모든 시도를 합쳐 논리 요청당 최대 한 번입니다. 시작, 요청, 문서 읽기, 해제에는 대기 제한이 있습니다. 사용자 지정 API 헤더가 있는 요청은 일반 탐색 결과로 대체하지 않고 실제 `fetch()`를 사용합니다. 재사용 HTML의 오류 상태를 유지하며 `responseType: 'base64'`는 원본 바이트의 base64를 반환합니다.
 
+  동일 출처의 공개 HTML 페이지에 `document: true`를 지정할 수 있습니다. Windows의 `auto` 또는 `browser` 모드에서는 스크립트를 끈 격리 문서에서 HTTPS 443 텍스트 GET을 읽을 수 있습니다. 리디렉션을 허용하고 사용자 지정 헤더, 본문 및 연결 주소 재지정을 생략해야 합니다. 다른 호스트의 동작은 유지됩니다. 도메인 및 인증 후 재요청 권한은 확장되지 않습니다.
+
 - `network.vpnHint: true`: 중국 본토에서 VPN이나 프록시가 필요할 수 있는 사이트에 선언합니다. 8초 넘게 기다리거나 실패하면 'VPN 또는 프록시가 필요할 수 있습니다'라고 안내합니다. 모든 오류를 VPN 탓으로 돌리지 마세요.
-- `network.confirmation: { selector, readySelector, requiredCookies, auto: { clickSelector, checkSelector?, birthDate? }, message }`: 사이트 연령 확인을 선언합니다. `selector`는 대화상자, `auto.clickSelector`는 그 안의 유일한 확인 버튼, `readySelector`는 접근 가능한 콘텐츠, `requiredCookies`는 확인 후 필요한 Cookie 이름입니다. 앱 입구에서 성인임을 확인한 뒤에만 숨겨진 브라우저가 클릭을 시뮬레이션하고 대화상자 소멸, 콘텐츠, Cookie 및 탐색 안정을 검사합니다. 규칙이 불완전하거나 일치하지 않거나 자동 확인에 실패하면 재시도할 수 있습니다. 오류에 사이트 내 인증 URL이 있으면 페이지에서 직접 처리한 뒤 완료를 누릅니다. 소스 도메인과 Cookie 분리 제한은 유지되며 작업 알림은 원래 작업을 자동 재전송하지 않습니다. 로그인, 결제 또는 게시에는 사용할 수 없습니다.
-
-`auto.birthDate`에 `{dateSelector}` 또는 `{yearSelector, monthSelector, daySelector}`를 선언합니다. 기기에서 성인 확인을 마쳤고 날짜 필드와 버튼이 유일한 동일 출처 연령 확인 양식에 있으며 다른 제출 가능 입력이 없을 때만 고정 날짜 1999-12-31을 입력해 제출합니다. 일치하지 않으면 조작하지 않으며 실제 생일은 읽지 않습니다.
-
-선택적 `auto.checkSelector`는 연령 확인 안의 유일한 체크박스를 선택합니다. 질문형 확인은 `auto.questionnaire: {rowSelector, submitSelector, answers: [{question, answer}]}`를 선언할 수 있습니다. 앱에서 성인 확인 후 모든 질문과 전체 답변이 정확히 일치하고 같은 양식이며 제출 버튼이 유일할 때만 자동 제출합니다. 모르는 질문이나 모호한 질문을 추측하지 않고 로그인 등 다른 양식을 채우지 않습니다.
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android와 Windows는 확인 화면, 본문과 필수 쿠키를 확인합니다. 사용자가 성인임을 확인하면 격리된 페이지에서 선언된 동일 출처 확인 동작을 수행할 수 있습니다. 사이트에서 직접 조작할 수도 있습니다. 문서와 URL이 500ms 이상 안정되면 원래 읽기 요청을 한 번만 재시도합니다. 다른 출처로 이동하거나 세션이 만료되거나 취소하면 재시도하지 않습니다.
 - 네트워크 오류에는 안전한 `diagnostics` 필드 `host`, `transport`, `reason`이 붙어 TLS 인증서, 핸드셰이크, DNS, 연결, 시간 초과를 구분합니다. 자동 로그에는 이 허용된 필드만 기록합니다. `reason: 'TLS_HANDSHAKE_TERMINATED'`는 네이티브 `HandshakeException.message`가 정확히 `Connection terminated during handshake`일 때만이며 (핸드셰이크 완료 전에 연결이 끊긴 것으로 인증서 실패가 아님), 본문이 없는 HTTPS GET / HEAD만 한 번 다시 시도하고 나머지는 다시 시도하지 않습니다.
 
 ### 이미지
 
 - `imageNetwork: { mode: 'browser', origin, domains }`: 이미지 도메인과 하위 도메인은 사이트 Cookie 권한과 독립적입니다. `origin`은 사이트 또는 이미지 도메인에 속합니다. HTTPS 443과 허용 헤더를 사용하고 origin이 선언된 사이트 도메인에 속하면 동일 출처 이미지에 브라우저 사이트 세션을 사용하고, 교차 출처 이미지, 외부 이미지 출처 및 동영상은 인증 정보를 보내지 않으며 허용된 이미지 도메인 간 리디렉션을 지원합니다. 이미지당 20 MiB, 복호화, 형식 검사, 디코딩, 사이트별 캐시는 유지합니다. 미지정 시 네이티브 전송입니다. 브라우저 리디렉션의 플랫폼 제한은 미디어 권한을 참고하세요.
-- `imageDecrypt`는 AES-CBC와 UTF-8 키 및 IV를 선언하며 도메인 목록을 사용하지 않습니다. 일반 이미지는 그대로 처리하고 나머지는 복호화 후 이미지 형식을 검증한 뒤 캐시합니다.
+- `imageDecrypt`는 도메인 목록 없이 세 가지 방식을 지원합니다: 고정 UTF-8 `key`/`iv` AES-CBC(엄격한 PKCS#7), Base64 텍스트 순환 XOR(`type: 'xor'`, 1–256바이트 키), `base:<key>:<mime>:<urlsafe-base64-ct>` 봉투(`type: 'base-envelope'`, SHA-256 파생 AES-256-ECB/PKCS#7). 일반 이미지는 그대로 처리하고 나머지는 복호화 후 이미지 형식을 검증한 뒤 캐시합니다.
 
 ```js
 imageDecrypt: {
@@ -417,9 +417,9 @@ WorkItem의 모든 필드에 더해:
 - 여러 회차인 동영상은 `detail(id).chapters`에 재생 순서대로 `[{ id, title }]`를 반환합니다. 각 `id`는 안정적이어야 하며 화질이나 임시 미디어 URL로 대신하면 안 됩니다. 앱은 같은 ID로 회차 선택, 진행 저장, 다운로드, 이어 보기를 하고 `videos(id, episodeId)`로 그 회차의 자료를 가져옵니다. 단일 회차는 `singleChapterId`를, 없으면 `'_'`를 씁니다.
 - `format`을 생략하면 MP4 직접 링크로 재생·다운로드합니다. HLS는 `format: 'hls'`를 반환하고 `media` 권한을 선언해야 합니다.
 - `type: 'video', category: 'live'`는 3차원 공개 라이브이며 홈과 카테고리에 이미지 카드만 표시합니다. `videos()`는 현재 공개 방송의 HLS만 반환하며 비공개·유료·오프라인 방송을 재생 가능한 것처럼 반환하지 않습니다. 갱신되는 재생 목록을 사용하며 VOD 위치 복원·저장이나 다운로드는 지원하지 않습니다. 녹화는 사용자 조작으로 시작하며 초기 창 이후의 새 세그먼트만 저장합니다. 중지나 앱 종료 시 끝나고 재실행 후 자동 재개하지 않습니다. 독립 미디어 세션과 백그라운드 작업이 세그먼트를 검증·복호화하여 완전한 로컬 목록을 저장합니다. 재연결 시 미디어를 다시 확인하며 인코딩 경계나 장시간 녹화는 분할됩니다. 실패해도 저장된 내용은 보존합니다. 다중화 MPEG-TS만 지원하며 MAP/fMP4, 저지연 PART, BYTERANGE, GAP은 지원하지 않습니다.
-- VOD는 `#EXT-X-ENDLIST`가 있는 완전하고 연속적인 MPEG-TS 또는 fMP4 목록을 요구합니다. fMP4는 미디어 앞의 단일 `#EXT-X-MAP` 초기화 세그먼트만 지원하며 초기화 변경과 바이트 범위는 지원하지 않습니다. 초기화와 미디어를 모두 주소 승인, 내용 검증 및 로컬 재작성하고 오프라인 재생과 내보내기에도 초기화를 보존합니다. 라이브는 여전히 MPEG-TS만 지원하며 순환 목록과 discontinuity를 허용합니다. 양쪽 모두 `METHOD=AES-128`, `KEYFORMAT=identity` CBC/PKCS7과 16바이트 키를 지원합니다. 미디어 IV는 명시하거나 순번에서 유도하며 암호화된 초기화는 명시 IV가 필요합니다. 키는 세션 메모리에만 남습니다. SAMPLE-AES, 다른 KEYFORMAT, BYTERANGE, GAP은 지원하지 않으며 VOD는 discontinuity도 거부합니다. `#EXT-X-TOKEN`은 제거합니다.
+- VOD는 `#EXT-X-ENDLIST`가 있는 완전한 MPEG-TS 또는 fMP4 목록을 요구합니다. fMP4는 미디어 앞의 단일 `#EXT-X-MAP` 초기화 세그먼트만 지원하며 초기화 변경과 바이트 범위는 지원하지 않습니다. 초기화와 미디어를 모두 주소 승인, 내용 검증 및 로컬 재작성하고 오프라인 재생과 내보내기에도 초기화를 보존합니다. VOD와 라이브 모두 `#EXT-X-DISCONTINUITY`를 허용하며 네이티브 재생은 epoch별로 리먹스 컨텍스트와 초기화 세그먼트를 다시 구성합니다. 양쪽 모두 `METHOD=AES-128`, `KEYFORMAT=identity` CBC/PKCS7과 16바이트 키를 지원합니다. 미디어 IV는 명시하거나 순번에서 유도하며 암호화된 초기화는 명시 IV가 필요합니다. 키는 세션 메모리에만 남습니다. SAMPLE-AES, 다른 KEYFORMAT, BYTERANGE, GAP은 지원하지 않습니다. `#EXT-X-TOKEN`은 제거합니다.
 - HLS 목록과 MPEG-TS 세그먼트는 PNG `roUd` 래퍼(원본 또는 zlib 압축)를 지원합니다. 래퍼 해제 후 분석·검증·복호화하며, 해제된 데이터에도 목록 2 MiB, 세그먼트 32 MiB 제한이 적용됩니다. 플러그인은 `format: 'hls'`를 반환하며 추가 권한이 필요하지 않습니다.
-- 재생할 때는 `127.0.0.1`에만 바인딩된 무작위 포트와 무작위 토큰을 쓰며, 제한된 URL 등록부에서 검증된 세그먼트를 필요할 때 읽습니다. 세션을 닫으면 요청이 취소됩니다. HLS 오프라인 다운로드는 현재 Android만 지원하며, 세그먼트마다 검증하고 SHA-256을 저장하며 이어받기와 취소가 가능하고 마지막에 Media3로 MP4를 만듭니다. 완전한 파일만 오프라인 라이브러리에 들어갑니다. fMP4는 초기화와 미디어를 순서대로 저장하며 Media3 TS 변환을 사용하지 않습니다.
+- 재생할 때는 `127.0.0.1`에만 바인딩된 무작위 포트와 무작위 토큰을 쓰며, 제한된 URL 등록부에서 검증된 세그먼트를 필요할 때 읽습니다. 세션을 닫으면 요청이 취소됩니다. 네이티브 오프라인 다운로드는 세그먼트마다 검증하고 SHA-256을 저장하며 이어받기와 취소가 가능하고, 단일 트랙 MPEG-TS는 탐색용 `sidx` 인덱스가 있는 fMP4로 저장합니다. `#EXT-X-DISCONTINUITY` 전후 초기화 매개변수가 호환되지 않으면 복호화된 로컬 `.m3u8`과 TS 세그먼트로 저장합니다. fMP4는 초기화와 미디어를 순서대로 저장하며 완전한 파일만 오프라인 라이브러리에 들어갑니다.
 
 ### 소설: `textChapter`
 

@@ -6,6 +6,19 @@ pub(super) fn batch(shell: Rc<Shell>, entries: &Value) {
     let page = shell.page(&shell.tr("批量操作"), false);
     let actions = row(6);
     page.body.append(&actions);
+    let domains = park_ffi::discovery_domains(Vec::new(), "all".into(), "all".into());
+    let mut labels = vec![shell.tr("默认")];
+    labels.extend(
+        domains
+            .iter()
+            .map(|id| shell.tr(crate::app::category_name(id))),
+    );
+    let category =
+        gtk::DropDown::from_strings(&labels.iter().map(String::as_str).collect::<Vec<_>>());
+    let grouping = row(6);
+    grouping.append(&category);
+    page.body.append(&grouping);
+    let mut personal = Vec::new();
     let mut choices = Vec::new();
     let all = gtk::CheckButton::with_label(&shell.tr("全选"));
     page.body.append(&all);
@@ -13,15 +26,124 @@ pub(super) fn batch(shell: Rc<Shell>, entries: &Value) {
         let key = string(entry, "key");
         let check = gtk::CheckButton::with_label(entry["name"].as_str().unwrap_or(&key));
         page.body.append(&check);
+        if !park_storage::plugins::is_official(entry) {
+            personal.push((key.clone(), check.clone(), entry.to_string()));
+        }
         choices.push((key, check));
+    }
+    if !personal.is_empty() {
+        let (s, p) = (shell.clone(), page.clone());
+        let remove = button(&shell.tr("卸载"), move || {
+            let items: Vec<_> = personal
+                .iter()
+                .filter(|(_, check, _)| check.is_active())
+                .map(|(key, check, row)| (key.clone(), check.clone(), row.clone()))
+                .collect();
+            if items.is_empty() {
+                return;
+            }
+            let (s, p) = (s.clone(), p.clone());
+            let token = p.scope.token();
+            glib::spawn_future_local(async move {
+                let names = items
+                    .iter()
+                    .map(|(key, _, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let dialog=gtk::AlertDialog::builder()
+                    .message(s.tr("卸载所选第三方站点？"))
+                    .detail(format!("{}\n{}",s.tr("这个站点的设置、登录信息与 Cookie 都会被删除。书架中的收藏与下载不受影响。"),names))
+                    .buttons([s.tr("取消"),s.tr("卸载")]).cancel_button(0).default_button(0).build();
+                if dialog.choose_future(Some(&s.window)).await != Ok(1) || !p.scope.current(&token)
+                {
+                    return;
+                }
+                let service = s.app.service.clone();
+                let host = s.app.browser.clone();
+                let expected = items
+                    .iter()
+                    .map(|(_, _, row)| row.clone())
+                    .collect::<Vec<_>>();
+                p.body.set_sensitive(false);
+                p.scope.clone().run(
+                    move |request| {
+                        let mut completed = 0;
+                        for row in expected {
+                            let result = service
+                                .preview_installed_plugin(
+                                    row,
+                                    "uninstall".into(),
+                                    None,
+                                    VERSION.into(),
+                                    request.clone(),
+                                )
+                                .and_then(|offer| {
+                                    service.confirm_plugin(
+                                        offer,
+                                        Box::new(host.clone()),
+                                        request.clone(),
+                                    )
+                                });
+                            if let Err(e) = result {
+                                return Ok((completed, Some(source_error(e))));
+                            }
+                            completed += 1;
+                        }
+                        Ok((completed, None))
+                    },
+                    move |result| {
+                        p.body.set_sensitive(true);
+                        match result {
+                            Ok((_, None)) => manage(s),
+                            Ok((completed, Some(error))) => {
+                                for (_, check, _) in items.iter().take(completed) {
+                                    check.set_active(false);
+                                    check.set_sensitive(false);
+                                }
+                                p.body.prepend(&label(&format!(
+                                    "{} / {} · {} · {}",
+                                    completed,
+                                    items.len(),
+                                    items[completed].0,
+                                    s.tr(error)
+                                )));
+                            }
+                            Err(e) => s.toast(&s.tr(e)),
+                        }
+                    },
+                );
+            });
+        });
+        remove.add_css_class("destructive-action");
+        grouping.append(&remove);
     }
     let choices = Rc::new(choices);
     let checks = choices.clone();
     all.connect_toggled(move |all| {
         for (_, item) in checks.iter() {
-            item.set_active(all.is_active())
+            item.set_active(item.is_sensitive() && all.is_active())
         }
     });
+    let (s, p, selected) = (shell.clone(), page.clone(), choices.clone());
+    grouping.append(&button(&shell.tr("选择分类"), move || {
+        let keys: Vec<_> = selected
+            .iter()
+            .filter(|(_, c)| c.is_active())
+            .map(|(k, _)| k.clone())
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let domain = category
+            .selected()
+            .checked_sub(1)
+            .and_then(|i| domains.get(i as usize))
+            .cloned();
+        let service = s.app.service.clone();
+        act(s.clone(), p.clone(), move |request| {
+            service.edit_plugins(keys, "category".into(), domain, request)
+        });
+    }));
     for (name, action) in [
         ("启用", "enable"),
         ("停用", "disable"),
@@ -165,6 +287,20 @@ pub(super) fn add(shell: Rc<Shell>) {
     }
 }
 
+fn repository_type_label(shell: &Shell, kind: &str) -> String {
+    let key = match kind {
+        "video" => "视频",
+        "comic" => "漫画",
+        "novel" => "小说",
+        "voice" => "音频",
+        "game" => "游戏",
+        "tavern" => "酒馆",
+        "article" => "文章",
+        other => other,
+    };
+    shell.tr(key)
+}
+
 fn repository_list(shell: Rc<Shell>, page: Page, out: &gtk::Box, entries: &Value) {
     if rows(entries).is_empty() {
         out.append(&label(&shell.tr("暂无内容")));
@@ -173,13 +309,31 @@ fn repository_list(shell: Rc<Shell>, page: Page, out: &gtk::Box, entries: &Value
     for entry in rows(entries) {
         let (shell, page, entry) = (shell.clone(), page.clone(), entry.clone());
         let line = row(8);
-        let name = label(&format!(
-            "{}  {}",
-            string(&entry, "name"),
-            string(&entry, "version")
-        ));
-        name.set_hexpand(true);
-        line.append(&name);
+        let info = column(2);
+        info.set_hexpand(true);
+        let name = string(&entry, "name");
+        info.append(&label(if name.is_empty() {
+            entry["key"].as_str().unwrap_or_default()
+        } else {
+            &name
+        }));
+        let mut meta = Vec::new();
+        if let Some(cat) = entry["category"].as_str().filter(|s| !s.is_empty()) {
+            meta.push(shell.tr(crate::app::category_name(cat)));
+        }
+        if let Some(ver) = entry["version"].as_str().filter(|s| !s.is_empty()) {
+            meta.push(format!("v{ver}"));
+        }
+        if let Some(kind) = entry["type"].as_str().filter(|s| !s.is_empty()) {
+            meta.push(repository_type_label(&shell, kind));
+        }
+        if !meta.is_empty() {
+            info.append(&dim_label(&meta.join(" · ")));
+        }
+        if let Some(desc) = entry["description"].as_str().filter(|s| !s.is_empty()) {
+            info.append(&dim_label(desc));
+        }
+        line.append(&info);
         if entry["linkVersion"].is_string() {
             let (s, p, key, repo) = (
                 shell.clone(),

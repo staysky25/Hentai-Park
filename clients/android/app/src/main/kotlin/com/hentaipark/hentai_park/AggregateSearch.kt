@@ -39,26 +39,45 @@ private class ConfirmationNeeded : Exception()
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,available:List<JSONObject>,initialKeyword:String="",searchLabel:String="搜索",initialDomain:String="",referenceSites:List<JSONObject> = available){
-    val context=LocalContext.current
+internal fun AggregateSearch(
+    store: ProgressStore, prefs: ReaderPreferences, available: List<JSONObject>, initialKeyword: String = "",
+    searchLabel: String = "搜索", initialDomain: String = "", referenceSites: List<JSONObject> = available,
+    initialDimension: String = "all", initialMedia: String = "all",
+) {
+    val context = LocalContext.current
     var domain by rememberSaveable { mutableStateOf(initialDomain) }
-    val bucket = remember(domain) { if (domain.isEmpty()) listOf("all") else listOf("domain",domain) }
+    var dimension by rememberSaveable { mutableStateOf(initialDimension) }
+    var media by rememberSaveable { mutableStateOf(initialMedia) }
+    // The storage contract accepts ["all"] or ["domain", id]; a temporary
+    // media/dimension refinement must not orphan existing search history.
+    val bucket = remember(domain) { if (domain.isEmpty()) listOf("all") else listOf("domain", domain) }
     val showModeSwitch = remember(referenceSites) {
         referenceSites.any { it.optBoolean("metadata") || (it.optBoolean("rankingOnly") && it.optBoolean("metadataDetail")) }
     }
     var metadataMode by rememberSaveable { mutableStateOf(false) }
-    val sites = remember(metadataMode, referenceSites, available, domain) {
-        if (metadataMode) {
-            referenceSites.filter {
-                it.optBoolean("metadata") && !it.optBoolean("rankingOnly") && it.optBoolean("search") &&
-                    (domain.isEmpty() || it.hasMetadataFor(domain))
-            }
-        } else {
-            if (domain.isEmpty()) available else available.filter { it.optString("category") == domain }
+    val scopedDomains = remember(prefs.domainOrder, dimension, media, metadataMode) {
+        searchScopeDomains(prefs.domainOrder, dimension, if (metadataMode) "all" else media)
+    }
+    val browseableMetadata = remember(referenceSites, domain, scopedDomains) {
+        referenceSites.filter { site ->
+            if (domain.isNotEmpty()) site.hasMetadataFor(domain)
+            else site.optBoolean("metadata") && scopedDomains.any { site.hasMetadataFor(it) }
         }
     }
-    val browseableMetadata = remember(referenceSites, domain) {
-        referenceSites.filter { (domain.isEmpty() && it.optBoolean("metadata")) || (domain.isNotEmpty() && it.hasMetadataFor(domain)) }
+    val sites = remember(metadataMode, browseableMetadata, available, domain, scopedDomains) {
+        if (metadataMode) {
+            browseableMetadata.filter { !it.optBoolean("rankingOnly") && it.optBoolean("search") }
+        } else {
+            available.filter { site ->
+                if (site.optBoolean("metadata")) {
+                    if (domain.isEmpty()) scopedDomains.any { site.hasMetadataFor(it) }
+                    else domain in scopedDomains && site.hasMetadataFor(domain)
+                } else {
+                    val category = site.optString("category")
+                    category in scopedDomains && (domain.isEmpty() || category == domain)
+                }
+            }
+        }
     }
     var showBlocked by rememberSaveable { mutableStateOf(false) }
     var hidePreviews by rememberSaveable { mutableStateOf(false) }
@@ -96,7 +115,9 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
         }
     }
     LaunchedEffect(bucket) { historyChange(KeywordHistoryEdit.Read) }
-    val declared=remember(referenceSites){JSONArray(referenceSites).toString()}
+    val declared = remember(referenceSites, scopedDomains) {
+        JSONArray(referenceSites.filter { it.optString("category") in scopedDomains }).toString()
+    }
     var refs by remember(declared,input.text,domain){mutableStateOf<List<WorkReference>>(emptyList())}
     LaunchedEffect(declared,input.text,domain){
         if(input.text.isNotBlank()) refs=withContext(Dispatchers.Default){searchWorkRefs(declared,input.text,domain,false)}
@@ -134,11 +155,11 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
                 concurrent.withPermit {
                     val args = JSONArray().put(options).toString()
                     val body = if (allowInteractive) {
-                        siteReader.read(context, prefs.proxy) { service, r ->
+                        siteReader.read(context) { service, r ->
                             service.browse(key, BrowseMethod.SEARCH, args, r)
                         }
                     } else {
-                        sourceCall(context, prefs.proxy) { service, r ->
+                        sourceCall(context) { service, r ->
                             val response = service.browse(key, BrowseMethod.SEARCH, args, r)
                             if (response.confirmation != null) {
                                 response.confirmation?.close()
@@ -191,6 +212,17 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
         targets = emptyList()
         revision++
     }
+    fun reconcileScope(preferMedia: Boolean = false) {
+        fun choices() = searchScopeDomains(prefs.domainOrder, dimension, if (metadataMode) "all" else media)
+        var compatible = choices()
+        if (compatible.isEmpty()) {
+            // For example, novels only exist in the 3D group. Keep the user's
+            // latest choice rather than leaving an empty category dropdown.
+            if (preferMedia) dimension = "all" else media = "all"
+            compatible = choices()
+        }
+        if (domain !in compatible) domain = ""
+    }
     if (showModeSwitch) {
         FlowRow(
             modifier = Modifier
@@ -205,6 +237,7 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
                 onClick = {
                     if (metadataMode) {
                         metadataMode = false
+                        reconcileScope()
                         clearResults()
                     }
                 },
@@ -227,26 +260,13 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
         sites = suggestions,
         prefs = prefs,
         showSource = !metadataMode,
+        reader = siteReader,
         label = searchLabel,
         translatedHint = searchPlaceholder,
         multilingualSearch = if (metadataMode) null else { words -> submit(words) },
     ) { keyword, site ->
         if (site == null) submit(listOf(keyword))
         else { siteQuery=keyword;selectedSource=site;selectedId=null;preview=null }
-    }
-    if (!metadataMode && referenceSites.isNotEmpty() && activeScopeFilterText(prefs).isNotEmpty()) {
-        Text(
-            text = prefs.tr(
-                "聚合搜索：{dimension}、{media}",
-                mapOf(
-                    "dimension" to prefs.tr(if (prefs.homeDimension == "all") "全部内容" else dimensionLabels.getValue(prefs.homeDimension)),
-                    "media" to prefs.tr(if (prefs.homeMedia == "all") "全部类型" else mediaLabels.getValue(prefs.homeMedia)),
-                ),
-            ),
-            modifier = Modifier.padding(horizontal = ParkGap.page, vertical = 2.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
     FlowRow(
         modifier = Modifier
@@ -255,7 +275,21 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
         horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        SearchDomainChoice(prefs, domain) { next ->
+        SearchDimensionChoice(prefs, dimension) { next ->
+            if (dimension != next) {
+                dimension = next
+                reconcileScope()
+                clearResults()
+            }
+        }
+        if (!metadataMode) SearchMediaChoice(prefs, media) { next ->
+            if (media != next) {
+                media = next
+                reconcileScope(preferMedia = true)
+                clearResults()
+            }
+        }
+        SearchDomainChoice(prefs, domain, scopedDomains) { next ->
             if (domain != next) {
                 domain = next
                 clearResults()
@@ -339,11 +373,34 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
                 }
             }
         }
+        if (term.isNotBlank() && targets.isEmpty()) item {
+            Text(prefs.tr("还没有启用的站点"), Modifier.padding(ParkGap.page))
+        }
+        val sharedFailures = active.keys.groupBy { active[it]?.value?.error }
+            .filter { (reason, keys) -> keys.size > 1 && reason in setOf("无法解析站点域名", "网络连接失败") }
         if (term.isNotBlank()) for(site in sites){
             val key=site.getString("key")
             val result=active[key] ?: continue
             item(key=key) {
                 val state=result.value ?: SiteResults(busy=true)
+                val group = sharedFailures[state.error]
+                if (group?.first() == key) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = ParkGap.page, vertical = ParkGap.s),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(prefs.tr("{count} 个站点搜索失败", mapOf("count" to group.size.toString())),
+                                style = MaterialTheme.typography.titleSmall)
+                            Text(prefs.tr(requireNotNull(state.error)), style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        FilledTonalButton(onClick = {
+                            group.forEach { failed -> searches.launch { load(failed) } }
+                        }) { Text(prefs.tr("全部重试")) }
+                    }
+                }
                 val document = state.first?.document
                 val loaded = remember(document) { document?.optJSONArray("items").objects() }
                 val rows = remember(loaded, filter, showBlocked, hidePreviews) {
@@ -352,7 +409,9 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
                 }
                 val hidden = loaded.size - rows.size
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 6.dp),
+                    modifier = Modifier.fillMaxWidth().padding(
+                        start = ParkGap.page, end = ParkGap.s, top = if (group == null) 6.dp else 0.dp,
+                    ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     SiteMark(key, site, prefs, 22.dp)
@@ -371,11 +430,18 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
                             mapOf("count" to (total ?: loaded.size).toString())),
                             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    if (group != null) {
+                        TextButton(
+                            onClick = { searches.launch { load(key) } },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text(prefs.tr("重试")) }
+                    }
                     TextButton(
                         onClick = { fromGroup = true; siteQuery = term; selectedId = null; selectedSource = key },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text(prefs.tr("全部"))
+                        Text(prefs.tr("全部"), color = if (group == null) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 when {
@@ -389,7 +455,11 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
                             Text(prefs.tr("去确认"))
                         }
                     }
-                    state.error != null -> Failure(state.error,prefs::tr){searches.launch{load(key)}}
+                    group != null -> HorizontalDivider(
+                        modifier = Modifier.padding(start = 46.dp, end = ParkGap.page),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                    )
+                    state.error != null -> SourceReadFailure(key, state.error, prefs) { searches.launch { load(key) } }
                     state.first != null -> {
                         if (hidden > 0) Text(prefs.tr("已隐藏 {count} 部", mapOf("count" to hidden.toString())),
                             Modifier.padding(horizontal = ParkGap.page), style = MaterialTheme.typography.bodySmall)
@@ -397,10 +467,10 @@ internal fun AggregateSearch(store:ProgressStore,prefs:ReaderPreferences,availab
                         if (rows.isNotEmpty()) {
                             val progress = rememberWorkCardProgress(store, prefs, historyRevision + undoRevision, key, rows)
                             var images by remember { mutableStateOf<SourceImages?>(null) }
-                            LaunchedEffect(key,store,prefs.proxy,state.first) {
+                            LaunchedEffect(key,store,state.first) {
                                 if (rows.any { it.optString("cover").startsWith("https://") }) {
                                     try {
-                                        receiveHandle(context,prefs.proxy,{ service,request -> service.sourceImages(key,store,request) }) { images=it }
+                                        receiveHandle(context,{ service,request -> service.sourceImages(key,store,request) }) { images=it }
                                         awaitCancellation()
                                     } catch(e:CancellationException){throw e}
                                     catch(_:SourceFailure){ /* 仍可从作品标题打开详情。 */ }

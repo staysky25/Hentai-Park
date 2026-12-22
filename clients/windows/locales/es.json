@@ -105,5 +105,14 @@
   "内容分类": "Clasificación de contenidos",
   "正在加载": "Cargando",
   "完成并重试": "Finalizar y reintentar",
-  "请在原站完成验证后再重试": "Completa la verificación en el sitio y vuelve a intentarlo."
+  "请在原站完成验证后再重试": "Completa la verificación en el sitio y vuelve a intentarlo.",
+  "年龄确认": "Confirmación de edad",
+  "在支持的系统上，截图和屏幕共享会隐藏此窗口。": "En sistemas compatibles, esta ventana se oculta en las capturas y al compartir la pantalla.",
+  "使用 Windows Hello 验证身份后解锁。": "Verifica tu identidad con Windows Hello para desbloquear la aplicación.",
+  "请至少选择一个分类，或跳过此步。": "Elige al menos una categoría u omite este paso.",
+  "复制图片": "Copiar imagen",
+  "批量复制": "Copiar varias",
+  "可订阅站点": "Sitios disponibles para suscribirte",
+  "暂无搜索历史": "No hay búsquedas recientes",
+  "尚无浏览历史": "Aún no hay historial de navegación"
 }

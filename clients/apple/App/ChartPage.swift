@@ -42,7 +42,7 @@ import SwiftUI
         ChartResults(session: session, library: library, chart: active, charts: charts,
                      locale: locale, incognito: incognito, tr: tr, settings: settings) { self.settings = $0 }
           .id(active.id)
-      } else { ProgressView().padding() }
+      } else { ParkPageLoading() }
     }.task(id: attempt) {
       do {
         guard let library = InstalledSources.library else { throw SiteReadError.malformed }
@@ -175,10 +175,12 @@ import SwiftUI
             }
           }
           if let error { Text(tr(error)); Button(tr("重试")) { revision += 1 } }
-          else if loading { ProgressView() }
+          else if loading {
+            if !rows.isEmpty { ProgressView().frame(maxWidth: .infinity) }
+          }
           else if more { Button(tr("加载更多")) { revision += 1 } }
           else if rows.isEmpty { Text(tr("暂无内容")) }
-        }
+        }.parkPageLoading(loading && rows.isEmpty && error == nil)
       }
     }.task(id: revision) {
       loading = true; error = nil
@@ -269,6 +271,7 @@ import SwiftUI
   @Environment(\.dismiss) private var dismiss
   @State private var active: String?
   @State private var choices: [SiteFilterQuery: [PluginOption.Choice]] = [:]
+  @State private var searches: [String: String] = [:]
   @State private var expiry: [SiteFilterQuery: Date] = [:]
   @State private var busy = false
   @State private var failed = false
@@ -358,7 +361,13 @@ import SwiftUI
                 }, tr: tr) { row in pick(option, row, remote: true) }.id(request)
               }
             } else if let options = option.values, !options.isEmpty {
-              ForEach(options, id: \.value) { pick(option, $0, remote: false) }
+              if options.count > 8 {
+                TextField(tr("搜索"), text: Binding(get: { searches[option.key] ?? "" },
+                  set: { searches[option.key] = $0 }))
+              }
+              let term = searches[option.key] ?? ""
+              ForEach(options.filter { term.isEmpty || localize($0.label).localizedCaseInsensitiveContains(term) },
+                      id: \.value) { pick(option, $0, remote: false) }
             } else if option.type == "switch" {
               Toggle(label, isOn: Binding(get: { values[option.key] == .flag(true) }, set: { change(option, .flag($0)) }))
             } else if option.type != "select" && option.type != "multi" {
@@ -423,6 +432,7 @@ import SwiftUI
   let tr: (String) -> String
   @ViewBuilder let choice: (PluginOption.Choice) -> Choice
   @State private var rows: [PluginOption.Choice]?
+  @State private var search = ""
   @State private var failed = false
   @State private var attempt = 0
 
@@ -430,7 +440,9 @@ import SwiftUI
     Group {
       if let rows {
         if rows.isEmpty { Text(tr("暂无内容")) }
-        ForEach(rows, id: \.value) { choice($0) }
+        if rows.count > 8 { TextField(tr("搜索"), text: $search) }
+        ForEach(rows.filter { search.isEmpty || $0.label.localizedCaseInsensitiveContains(search) },
+                id: \.value) { choice($0) }
       } else if failed { Button(tr("重试")) { attempt += 1 } }
       else { ProgressView() }
     }.task(id: attempt) {
@@ -494,18 +506,29 @@ import SwiftUI
           } else {
             Text(row.title).font(.headline)
             if let error { Text(tr(error)); Button(tr("重试")) { attempt += 1 } }
-            else if loading { ProgressView() }
-            else if references.isEmpty && works.isEmpty { Text(tr("未找到作品资料")) }
-            else {
+            else if !loading && references.isEmpty && works.isEmpty { Text(tr("未找到作品资料")) }
+            else if !loading {
               Text(tr("选择作品"))
-              ForEach(references) { item in Button(item.title) { automatic = false; selectedID = item.id; attempt += 1 } }
-              ForEach(works) { item in Button(item.title) { automatic = false; work = item.id } }
+              ForEach(references) { item in
+                ParkResultLink(title: item.title, subtitle: item.code, icon: "doc.text") {
+                  automatic = false; selectedID = item.id; attempt += 1
+                }
+              }
+              if let site {
+                ForEach(works) { item in
+                  Button { automatic = false; work = item.id } label: {
+                    ParkResultPreview(session: session, site: site, item: item, tr: tr) {
+                      Text(item.title)
+                    }.contentShape(Rectangle())
+                  }.buttonStyle(.plain)
+                }
+              }
             }
             if !loading && (error != nil || (references.isEmpty && works.isEmpty) || preferred.flatMap({ key in sites.first { $0.key == key } }) == nil) {
               ForEach(ordered.filter { $0.key != site?.key }) { other in Button(other.name ?? other.key) { switchSite(other) } }
             }
           }
-        }
+        }.parkPageLoading(loading && detail == nil && error == nil)
       }
     }.task(id: attempt) {
       guard let site else { loading = false; return }

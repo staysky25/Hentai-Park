@@ -52,7 +52,7 @@ internal fun TavernBooks(store:ProgressStore,prefs:ReaderPreferences,linked:JSON
     LaunchedEffect(choose,siteAttempt) {
         if(choose) {
             sites=null;siteError=false
-            try {sites=JSONArray(sourceCall(context,prefs.proxy){s,r->s.discoverySources(r)}).objects().filter {it.optString("type")=="tavern" && it.optBoolean("lorebooks")}}
+            try {sites=JSONArray(sourceCall(context){s,r->s.discoverySources(r)}).objects().filter {it.optString("type")=="tavern" && it.optBoolean("lorebooks")}}
             catch(e:CancellationException){throw e}
             catch(_:Exception){siteError=true}
         }
@@ -99,7 +99,7 @@ internal fun TavernBooks(store:ProgressStore,prefs:ReaderPreferences,linked:JSON
                         val options=sites
                         when {
                             siteError -> Failure("加载失败",prefs::tr){siteAttempt++}
-                            options==null -> CircularProgressIndicator()
+                            options==null -> PageLoading()
                             options.isEmpty() -> Text(prefs.tr("没有可用站点，请先启用或添加。"))
                             else -> LazyColumn {items(options){row->TextButton(onClick={
                                 prior=ArrayList(rows.orEmpty().map{it.id});source=row.getString("key");choose=false

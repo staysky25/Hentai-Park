@@ -150,6 +150,27 @@ headerbar {{
     background-color: {workspace};
 }}
 
+.park-onboarding progressbar text {{
+    color: {on_variant};
+}}
+
+.park-onboarding progressbar progress,
+.park-onboarding button.suggested-action,
+.park-onboarding checkbutton check:checked {{
+    background-image: none;
+    background-color: {accent};
+    border-color: {accent};
+    color: {accent_fg};
+}}
+
+.park-onboarding button.suggested-action:hover {{
+    background-color: {accent_hover};
+}}
+
+.park-onboarding checkbutton {{
+    padding: 4px 0;
+}}
+
 button {{
     border-radius: 8px;
     transition: background-color 150ms ease, border-color 150ms ease;
@@ -190,6 +211,46 @@ button.park-tab-active {{
 
 button.park-tab-active:hover {{
     background-color: {accent_soft};
+}}
+
+flowbox.park-tags > flowboxchild {{
+    padding: 0;
+    margin: 0;
+}}
+
+button.park-action-tag, button.park-service {{
+    border: none;
+    box-shadow: none;
+    background: {high};
+    color: {on_surface};
+    border-radius: 999px;
+    padding: 4px 8px;
+    min-height: 20px;
+    font-size: 0.92em;
+    font-weight: 500;
+}}
+
+button.park-service {{
+    border-radius: 10px;
+    min-height: 24px;
+    padding: 5px 12px;
+}}
+
+button.park-service:checked, button.park-action-tag:checked {{
+    background: {accent_soft};
+    color: {accent_soft_fg};
+}}
+
+button.park-reverse-picker {{
+    border: 1px solid {outline};
+    border-radius: 16px;
+    background: {high};
+    min-height: 150px;
+    padding: 0;
+}}
+
+button.park-action-tag:hover, button.park-service:hover, button.park-reverse-picker:hover {{
+    background: {highest};
 }}
 
 button.park-chip {{
@@ -297,6 +358,30 @@ button.park-card:hover {{
     color: {on_surface};
     font-size: 20px;
     font-weight: 600;
+}}
+
+.park-shelf-header,
+.park-site-row {{
+    border-bottom: 1px solid {outline};
+    padding-bottom: 4px;
+}}
+
+.park-shelf-header button.flat,
+.park-site-row button.image-button {{
+    color: {on_variant};
+}}
+
+.park-shelf-header button.park-shelf-title {{
+    color: {on_surface};
+    font-size: 16px;
+    font-weight: 600;
+    padding: 4px 8px;
+}}
+
+.park-shelf-header button.flat:hover,
+.park-site-row button.flat:hover {{
+    color: {accent_soft_fg};
+    background-color: {accent_soft};
 }}
 
 .park-list-row {{

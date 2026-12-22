@@ -54,6 +54,33 @@ public sealed class MainWindow : Window
     private WorkspaceTab _activeTab = null!;
 
     private Grid _rootGrid = null!;
+    private readonly WorkspacePanel _workspace = new();
+
+    // Leave the native title bar and its caption hit rectangles in window coordinates.
+    private sealed class WorkspacePanel : Panel
+    {
+        private readonly ScaleTransform transform = new();
+
+        public void ApplyScale()
+        {
+            transform.ScaleX = transform.ScaleY = AppSettings.Instance.DesktopScale / 100.0;
+            Children[0].RenderTransform = transform;
+            InvalidateMeasure();
+        }
+
+        protected override Windows.Foundation.Size MeasureOverride(Windows.Foundation.Size size)
+        {
+            var child = Children[0];
+            child.Measure(new(size.Width / transform.ScaleX, size.Height / transform.ScaleY));
+            return new(child.DesiredSize.Width * transform.ScaleX, child.DesiredSize.Height * transform.ScaleY);
+        }
+
+        protected override Windows.Foundation.Size ArrangeOverride(Windows.Foundation.Size size)
+        {
+            Children[0].Arrange(new(0, 0, size.Width / transform.ScaleX, size.Height / transform.ScaleY));
+            return size;
+        }
+    }
     private Grid _titleBarDragRegion = null!;
     private Button _backButton = null!;
     private Button _forwardButton = null!;
@@ -227,6 +254,38 @@ public sealed class MainWindow : Window
         _rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(46) });
         _rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
+        _rootGrid.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
+        void ScaleShortcut(VirtualKey key, int step, VirtualKeyModifiers modifiers = VirtualKeyModifiers.Control)
+        {
+            var shortcut = new KeyboardAccelerator { Key = key, Modifiers = modifiers };
+            shortcut.Invoked += (_, e) =>
+            {
+                if (IsGated || CurrentActiveView is ReaderSurface) return;
+                e.Handled = true;
+                AppSettings.Instance.DesktopScale = step == 0 ? 100 : AppSettings.Instance.DesktopScale + step;
+            };
+            _rootGrid.KeyboardAccelerators.Add(shortcut);
+        }
+        ScaleShortcut((VirtualKey)0xBB, 5); // OEM plus
+        ScaleShortcut((VirtualKey)0xBB, 5, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift);
+        ScaleShortcut((VirtualKey)0xBD, -5); // OEM minus
+        ScaleShortcut(VirtualKey.Add, 5);
+        ScaleShortcut(VirtualKey.Subtract, -5);
+        ScaleShortcut(VirtualKey.Number0, 0);
+        ScaleShortcut(VirtualKey.NumberPad0, 0);
+        int scaleWheel = 0;
+        _workspace.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, e) =>
+        {
+            if (IsGated || CurrentActiveView is ReaderSurface || e.KeyModifiers != VirtualKeyModifiers.Control) return;
+            var props = e.GetCurrentPoint(_workspace).Properties;
+            if (props.IsHorizontalMouseWheel) return;
+            e.Handled = true;
+            scaleWheel += props.MouseWheelDelta;
+            if (Math.Abs(scaleWheel) < 120) return;
+            AppSettings.Instance.DesktopScale += 5 * (scaleWheel / 120);
+            scaleWheel %= 120;
+        }), true);
+
         // Global Ctrl+K, Alt+Left, Alt+Right, Ctrl+W keyboard accelerators
         var ctrlK = new KeyboardAccelerator { Key = VirtualKey.K, Modifiers = VirtualKeyModifiers.Control };
         ctrlK.Invoked += (_, e) =>
@@ -309,15 +368,16 @@ public sealed class MainWindow : Window
             _tabs.Add(primaryTab);
             _activeTab = primaryTab;
 
-            Grid.SetRow(_primaryStageHost, 1);
-            _rootGrid.Children.Add(_primaryStageHost);
+            _workspace.Children.Add(_primaryStageHost);
         }
         else
         {
             _navView = BuildNavigationView(c);
-            Grid.SetRow(_navView, 1);
-            _rootGrid.Children.Add(_navView);
+            _workspace.Children.Add(_navView);
         }
+        _workspace.ApplyScale();
+        Grid.SetRow(_workspace, 1);
+        _rootGrid.Children.Add(_workspace);
 
         // Non-blocking Toast / InfoBar host (above workspace, below lock/onboarding overlays)
         _toastHost = new Border
@@ -1082,126 +1142,12 @@ public sealed class MainWindow : Window
         NavigateInActiveTab(builder, recordHistory: false, returnView: null, targetTab: primary);
     }
 
-    private Grid BuildOnboardingOverlay(ParkBrushScheme c)
-    {
-        var overlay = new Grid
+    private Grid BuildOnboardingOverlay(ParkBrushScheme c) =>
+        new OnboardingView(this, c, () =>
         {
-            Background = c.Surface,
-            Visibility = Visibility.Collapsed,
-        };
-
-        var card = new StackPanel
-        {
-            MaxWidth = 520,
-            Spacing = 20,
-            Padding = new Thickness(36),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Background = c.Card,
-            CornerRadius = new CornerRadius(20),
-            BorderBrush = c.OutlineVariant,
-            BorderThickness = new Thickness(1),
-        };
-
-        var settings = AppSettings.Instance;
-        var stage = settings.AdultConfirmed ? 1 : 0;
-        var interests = settings.HomeCategories.Count == 0
-            ? settings.DomainOrder.ToHashSet(StringComparer.Ordinal) : settings.HomeCategories.ToHashSet(StringComparer.Ordinal);
-        var appLock = settings.AppLock;
-
-        void ShowStage()
-        {
-            card.Children.Clear();
-            card.Children.Add(ParkKit.SerifHeader(stage switch
-            {
-                0 => "HentaiPark",
-                1 => L.Tr("隐私偏好"),
-                _ => L.Tr("感兴趣的分类"),
-            }, 28));
-            if (stage == 0)
-            {
-                card.Children.Add(new TextBlock { Text = L.Tr("本应用仅面向已满 18 周岁的成年人，请在当地法律允许范围内使用。"),
-                    TextWrapping = TextWrapping.Wrap });
-                card.Children.Add(ParkKit.PrimaryButton(L.Tr("我已满 18 周岁并进入"), "\uE73E", () =>
-                {
-                    settings.AdultConfirmed = true;
-                    stage = 1;
-                    ShowStage();
-                }));
-            }
-            else if (stage == 1)
-            {
-                var covers = new CheckBox { Content = L.Tr("模糊封面"), IsChecked = settings.BlurCovers };
-                var capture = new CheckBox { Content = L.Tr("安全屏幕"), IsChecked = settings.SecureScreen };
-                var identity = new CheckBox { Content = L.Tr("应用锁"), IsChecked = appLock };
-                covers.Click += (_, _) => settings.BlurCovers = covers.IsChecked == true;
-                capture.Click += (_, _) => settings.SecureScreen = capture.IsChecked == true;
-                card.Children.Add(covers);
-                card.Children.Add(capture);
-                card.Children.Add(identity);
-                var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
-                card.Children.Add(error);
-                card.Children.Add(ParkKit.PrimaryButton(L.Tr("下一步"), "\uE76C", async () =>
-                {
-                    card.IsHitTestVisible = false;
-                    try
-                    {
-                        if (identity.IsChecked == true && !appLock &&
-                            !await NativeWindowHelper.AuthenticateWindowsHelloAsync(this, L.Tr("验证身份以开启应用锁")))
-                        {
-                            identity.IsChecked = false;
-                            error.Text = L.Tr("未完成：{items}").Replace("{items}", L.Tr("应用锁"));
-                            return;
-                        }
-                        appLock = identity.IsChecked == true;
-                        stage = 2;
-                        ShowStage();
-                    }
-                    finally { card.IsHitTestVisible = true; }
-                }));
-            }
-            else
-            {
-                var error = new TextBlock { TextWrapping = TextWrapping.Wrap };
-                var saving = false;
-                async Task Complete(bool skip)
-                {
-                    if (saving || (!skip && interests.Count == 0)) return;
-                    saving = true;
-                    card.IsHitTestVisible = false;
-                    try
-                    {
-                        settings.AppLock = appLock;
-                        settings.HomeCategories = skip ? [] : settings.DomainOrder.Where(interests.Contains).ToArray();
-                        await settings.FlushAsync();
-                        settings.Onboarded = true;
-                        await settings.FlushAsync();
-                        if (_standaloneWork is null) SelectPrimarySection("discover", null);
-                        RefreshOverlaysVisibility();
-                    }
-                    catch { settings.Onboarded = false; error.Text = L.Tr("保存失败，请重试"); }
-                    finally { saving = false; card.IsHitTestVisible = true; }
-                }
-                var finish = ParkKit.PrimaryButton(L.Tr("完成"), "\uE73E", async () => await Complete(false));
-                finish.IsEnabled = interests.Count > 0;
-                foreach (var id in settings.DomainOrder)
-                {
-                    var choice = new CheckBox { Content = L.DomainDisplayName(id), IsChecked = interests.Contains(id) };
-                    choice.Checked += (_, _) => { interests.Add(id); finish.IsEnabled = true; };
-                    choice.Unchecked += (_, _) => { interests.Remove(id); finish.IsEnabled = interests.Count > 0; };
-                    card.Children.Add(choice);
-                }
-                card.Children.Add(ParkKit.TonalButton(L.Tr("上一步"), onClick: () => { stage = 1; ShowStage(); }));
-                card.Children.Add(ParkKit.TonalButton(L.Tr("跳过"), onClick: async () => await Complete(true)));
-                card.Children.Add(error);
-                card.Children.Add(finish);
-            }
-        }
-        ShowStage();
-        overlay.Children.Add(new ScrollViewer { Content = card, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(12) });
-        return overlay;
-    }
+            if (_standaloneWork is null) SelectPrimarySection("discover", null);
+            RefreshOverlaysVisibility();
+        });
 
     private Grid BuildLockOverlay(ParkBrushScheme c)
     {
@@ -1381,6 +1327,7 @@ public sealed class MainWindow : Window
             if (_incognitoPill is not null)
                 _incognitoPill.Visibility = AppSettings.Instance.Incognito ? Visibility.Visible : Visibility.Collapsed;
 
+            if (key == "desktopScale") _workspace.ApplyScale();
             if (key is "secureScreen" or "appLock")
                 ApplySecurityAndTheme();
             if (key == "appLock" && !AppSettings.Instance.AppLock) SetLocked(false);

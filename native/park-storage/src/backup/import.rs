@@ -6,7 +6,6 @@ use crate::{
     cookies::{self, Files},
     recovery::{valid_key, Partition},
 };
-use flate2::read::MultiGzDecoder;
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
 use std::{
@@ -35,7 +34,7 @@ impl DecodedBackup {
             return Err(Error::Cancelled);
         }
         let compressed = CancelRead::new(stream, &cancelled);
-        let decoded = CancelRead::new(MultiGzDecoder::new(compressed), &cancelled);
+        let decoded = CancelRead::new(super::envelope::decode(compressed), &cancelled);
         let parsed = serde_json::from_reader(std::io::BufReader::new(decoded));
         if cancelled() {
             return Err(Error::Cancelled);
@@ -187,7 +186,7 @@ impl Import {
         };
         if !data["settings"].is_null() {
             let mut incoming = object(Some(data["settings"].take()))?;
-            super::desktop::portable_theme(&mut incoming)?;
+            super::desktop::normalize_imported_settings(&mut incoming)?;
             if !incoming
                 .iter()
                 .all(|(k, v)| park_domain::settings::valid(k, v))

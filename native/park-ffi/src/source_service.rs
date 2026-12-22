@@ -91,8 +91,16 @@ pub enum SourceFailure {
     Limit,
     #[error("access_denied")]
     AccessDenied,
+    #[error("not_found")]
+    NotFound,
 }
 type Result<T> = std::result::Result<T, SourceFailure>;
+
+#[uniffi::export(callback_interface)]
+pub trait SystemProxyResolver: Send + Sync {
+    /// Empty string for DIRECT, HTTP(S) proxy URL for a tunnel, None on failure.
+    fn resolve(&self, origin: String) -> Option<String>;
+}
 
 #[uniffi::export(callback_interface)]
 pub trait SourceBrowser: Send + Sync {
@@ -144,6 +152,10 @@ impl park_runtime::BrowserTransport for BrowserTransportBridge {
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| park_runtime::Error::Network)?;
         if let Some(error) = value["error"].as_str() {
+            // Keep the recovery marker for the runtime's network retry decision.
+            if value["recoveryAttempted"] == true && matches!(error, "NETWORK" | "CONNECTION") {
+                return Ok(value);
+            }
             return Err(match error {
                 "CANCELLED" => park_runtime::Error::Cancelled,
                 "TIMEOUT" => park_runtime::Error::Timeout,
@@ -186,6 +198,7 @@ impl From<park_runtime::Error> for SourceFailure {
             park_runtime::Error::Dns => Self::Dns,
             park_runtime::Error::Limit => Self::Limit,
             park_runtime::Error::Config => Self::Configuration,
+            park_runtime::Error::Incompatible => Self::Unsupported,
             park_runtime::Error::Script => Self::Parse,
             _ => Self::Unavailable,
         }
@@ -205,6 +218,11 @@ pub trait TavernOutput: Send + Sync {
 
 #[uniffi::export]
 impl SourceService {
+    pub fn set_app_version(&self, version: String) -> Result<()> {
+        self.catalog
+            .set_compatibility(&version, plugins::api())
+            .map_err(Into::into)
+    }
     pub fn tavern_models(
         &self,
         base: String,
@@ -280,44 +298,7 @@ fn check_browser_resource(
     headers: &serde_json::Value,
     bytes: &[u8],
 ) -> std::result::Result<(), park_net::Error> {
-    use std::sync::LazyLock;
-    static CHALLENGE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']|<title[^>]*>\s*(?:Just a moment(?:\.{3}|…)?\s*</title>|Attention Required!?\s*\|\s*Cloudflare\b)"#).unwrap()
-    });
-    if headers["cf-mitigated"] == "challenge" {
-        return Err(park_net::Error::ConfirmationRequired);
-    }
-    let prefix = &bytes[..bytes.len().min(65536)];
-    let declared_html = headers["content-type"].as_str().is_some_and(|value| {
-        value
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .eq_ignore_ascii_case("text/html")
-    });
-    let start = prefix
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(prefix)
-        .trim_ascii_start();
-    if !start.starts_with(b"<") {
-        return Ok(());
-    }
-    if !declared_html
-        && ![b"<!doctype html".as_slice(), b"<html", b"<title", b"<head"]
-            .iter()
-            .any(|tag| {
-                start
-                    .get(..tag.len())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(tag))
-            })
-    {
-        return Ok(());
-    }
-    if CHALLENGE.is_match(&String::from_utf8_lossy(prefix)) {
-        return Err(park_net::Error::ConfirmationRequired);
-    }
-    if (200..300).contains(&status) {
+    if park_runtime::browser_document(headers, bytes)? && (200..300).contains(&status) {
         return Err(park_net::Error::Blocked);
     }
     Ok(())
@@ -544,6 +525,16 @@ pub struct VideoLines {
 #[derive(Object)]
 pub struct WebPlayback(park_net::WebNavigation);
 
+/// Windows 由同一插件实例提供网页入口，导航策略与移动端共享。
+#[cfg(target_os = "windows")]
+#[uniffi::export]
+pub fn host_web_playback(entry: String) -> Result<Arc<WebPlayback>> {
+    let value = serde_json::from_str(&entry).map_err(|_| SourceFailure::Unsupported)?;
+    let navigation =
+        park_net::WebNavigation::from_plugin(&value).map_err(|_| SourceFailure::Unsupported)?;
+    Ok(Arc::new(WebPlayback(navigation)))
+}
+
 #[uniffi::export]
 impl WebPlayback {
     pub fn url(&self) -> String {
@@ -572,7 +563,7 @@ fn open_source_service(
     support: String,
     cache_directory: String,
     polyfills: String,
-    proxy: String,
+    proxy: Box<dyn crate::SystemProxyResolver>,
     system_roots: Vec<Vec<u8>>,
     browser: Option<Arc<dyn park_runtime::BrowserTransport>>,
 ) -> Result<Arc<SourceService>> {
@@ -615,7 +606,7 @@ impl SourceService {
         support: String,
         cache_directory: String,
         polyfills: String,
-        proxy: String,
+        proxy: Box<dyn crate::SystemProxyResolver>,
         system_roots: Vec<Vec<u8>>,
     ) -> Result<Arc<Self>> {
         open_source_service(
@@ -632,7 +623,7 @@ impl SourceService {
         support: String,
         cache_directory: String,
         polyfills: String,
-        proxy: String,
+        proxy: Box<dyn crate::SystemProxyResolver>,
         system_roots: Vec<Vec<u8>>,
         browser: Box<dyn SourceBrowser>,
     ) -> Result<Arc<Self>> {
@@ -644,6 +635,9 @@ impl SourceService {
             system_roots,
             Some(Arc::new(BrowserTransportBridge(Arc::from(browser)))),
         )
+    }
+    pub fn set_site_dns_fallback(&self, enabled: bool) {
+        self.routes.transport.set_site_dns_fallback(enabled);
     }
     pub fn video_lines(
         &self,
@@ -802,7 +796,7 @@ impl RouteHost {
     fn open(
         cache: String,
         sessions: Arc<Sessions>,
-        proxy: String,
+        proxy: Box<dyn crate::SystemProxyResolver>,
         system_roots: Vec<Vec<u8>>,
     ) -> Result<Arc<Self>> {
         Self::open_with_browser(cache, sessions, proxy, system_roots, None)
@@ -811,23 +805,16 @@ impl RouteHost {
     fn open_with_browser(
         cache: String,
         sessions: Arc<Sessions>,
-        proxy: String,
+        proxy: Box<dyn crate::SystemProxyResolver>,
         system_roots: Vec<Vec<u8>>,
         browser: Option<Arc<dyn park_media::BrowserFetcher>>,
     ) -> Result<Arc<Self>> {
-        let proxy = if proxy.trim().is_empty() {
-            None
-        } else {
-            let url = if proxy.contains("://") {
-                proxy
-            } else {
-                format!("http://{proxy}")
-            };
-            Some(Url::parse(&url).map_err(|_| SourceFailure::Unavailable)?)
-        };
         let transport = Arc::new(
-            Transport::with_system_trust(proxy, system_roots)
-                .map_err(|_| SourceFailure::Unavailable)?,
+            Transport::with_system_trust(
+                Some(Arc::new(move |origin| proxy.resolve(origin))),
+                system_roots,
+            )
+            .map_err(|_| SourceFailure::Unavailable)?,
         );
         let runtime = playback_runtime()?;
         Ok(Arc::new(Self {
@@ -1001,7 +988,7 @@ impl PlaybackSession {
     }
 }
 
-pub use discovery::{search_work_refs, WorkReference};
+pub use discovery::{matching_work_ids, search_work_refs, WorkReference};
 
 #[cfg(test)]
 mod tests {

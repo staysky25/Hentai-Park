@@ -6,6 +6,12 @@ const KEY = /^[A-Za-z0-9_-]{1,100}$/;
 export const isSourceKey = (value: unknown): value is string =>
   typeof value === 'string' && KEY.test(value) && value !== '_app';
 const VERSION = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+export function compareVersions(a: string, b: string): number {
+  const left = a.split(/[.+-]/, 3).map(Number);
+  const right = b.split(/[.+-]/, 3).map(Number);
+  for (let i = 0; i < 3; i++) if (left[i]! !== right[i]!) return left[i]! - right[i]!;
+  return 0;
+}
 // Align with lib/engine/domains.dart: allow underscores inside CDN/subdomain labels
 const DOMAIN = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const CHAT_DOMAIN = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::(?:443|[1-9][0-9]{3,4}))?$/;
@@ -401,7 +407,14 @@ export function validateManifest(input: unknown): asserts input is PluginManifes
   string(input.name, 'name', 256);
   string(input.version, 'version', 256);
   string(input.minAppVersion, 'minAppVersion', 256);
-  if (!VERSION.test(input.version) || !VERSION.test(input.minAppVersion)) fail('version and minAppVersion must be three-part versions');
+  if (input.maxAppVersion !== undefined) string(input.maxAppVersion, 'maxAppVersion', 256);
+  if (!VERSION.test(input.version) || !VERSION.test(input.minAppVersion) ||
+      (input.maxAppVersion !== undefined && !VERSION.test(input.maxAppVersion))) {
+    fail('version bounds must be three-part versions');
+  }
+  if (input.maxAppVersion !== undefined && compareVersions(input.maxAppVersion, input.minAppVersion) <= 0) {
+    fail('maxAppVersion must be greater than minAppVersion');
+  }
   if (!sourceContract.types.includes(input.type as never)) fail('type is invalid');
   if (!sourceContract.categories.includes(input.category as never)) fail('category is invalid');
   parsedUrl(input.homepage, 'homepage');
@@ -423,12 +436,20 @@ export function validateManifest(input: unknown): asserts input is PluginManifes
   if (input.imageNetwork !== undefined) validatePermissions(input.imageNetwork, 'imageNetwork', manifestDomains, 'image');
   if (input.imageDecrypt !== undefined) {
     object(input.imageDecrypt, 'imageDecrypt');
-    if (input.imageDecrypt.type !== 'aes-cbc') fail('imageDecrypt.type is invalid');
-    string(input.imageDecrypt.key, 'imageDecrypt.key', 32);
-    string(input.imageDecrypt.iv, 'imageDecrypt.iv', 16);
-    const keyBytes = new TextEncoder().encode(input.imageDecrypt.key).byteLength;
-    if (![16, 24, 32].includes(keyBytes) || new TextEncoder().encode(input.imageDecrypt.iv).byteLength !== 16) {
-      fail('imageDecrypt key/iv must be AES-CBC lengths');
+    const decryptType = input.imageDecrypt.type;
+    if (decryptType === 'aes-cbc') {
+      string(input.imageDecrypt.key, 'imageDecrypt.key', 32);
+      string(input.imageDecrypt.iv, 'imageDecrypt.iv', 16);
+      const keyBytes = new TextEncoder().encode(input.imageDecrypt.key).byteLength;
+      if (![16, 24, 32].includes(keyBytes) || new TextEncoder().encode(input.imageDecrypt.iv).byteLength !== 16) {
+        fail('imageDecrypt key/iv must be AES-CBC lengths');
+      }
+    } else if (decryptType === 'xor') {
+      string(input.imageDecrypt.key, 'imageDecrypt.key', 256);
+      const keyBytes = new TextEncoder().encode(input.imageDecrypt.key).byteLength;
+      if (keyBytes < 1 || keyBytes > 256) fail('imageDecrypt.key must be 1..=256 UTF-8 bytes');
+    } else if (decryptType !== 'base-envelope') {
+      fail('imageDecrypt.type is invalid');
     }
   }
   for (const field of ['navigationDomains', 'frameDomains'] as const) {

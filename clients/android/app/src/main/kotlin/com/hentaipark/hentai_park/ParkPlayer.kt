@@ -1,15 +1,28 @@
 package com.hentaipark.hentai_park
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.CompletableDeferred
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal fun createParkPlayer(context: Context): ExoPlayer {
+internal fun createParkPlayer(context: Context, pool: Int = 1): ExoPlayer {
     val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
-    return ExoPlayer.Builder(context, renderers).build()
+    val builder = ExoPlayer.Builder(context, renderers)
+    // Set a buffering target per pool slot. Decoder and surface memory is separate.
+    if (pool > 1) {
+        val share = Runtime.getRuntime().maxMemory() / 3 / pool
+        builder.setLoadControl(
+            DefaultLoadControl.Builder()
+                .setTargetBufferBytes(share.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                .build(),
+        )
+    }
+    return builder.build()
 }
 
 // A PlayerView can be bound before its SurfaceView exists. Some hardware decoders
@@ -30,4 +43,10 @@ internal suspend fun ExoPlayer.awaitVideoSurface() {
             removeListener(listener)
         }
     }
+}
+
+internal tailrec fun Context.activity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.activity()
+    else -> null
 }

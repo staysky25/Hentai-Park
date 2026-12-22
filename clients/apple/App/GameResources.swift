@@ -98,7 +98,7 @@ import UIKit
           }
           GameQueueRows(session:session, source:work.source, work:work.workId, tr:tr)
         }
-        if busy || list == nil && failure == nil { ProgressView() }
+        if busy && list != nil { ProgressView() }
         if let failure {
           Text(tr(failure))
           Button(tr("重试")) {
@@ -107,7 +107,7 @@ import UIKit
             } else { attempt += 1 }
           }
         }
-      }
+      }.parkPageLoading(list == nil && failure == nil)
     }
     .task(id: attempt) {
       failure = nil
@@ -195,6 +195,7 @@ import UIKit
   var media: String?
   var status: Int32?
   var showEmpty = false
+  var hasOtherDownloads = false
   let tr: (String) -> String
   @EnvironmentObject private var queue: DownloadQueue
   @Environment(\.scenePhase) private var phase
@@ -210,7 +211,15 @@ import UIKit
     Section {
       if records == nil && !failed { ProgressView() }
       ForEach(visible) { row in GameDownloadRow(session:session,row:row,tr:tr) }
-      if showEmpty && records != nil && visible.isEmpty && !failed { Text(tr("没有下载任务")) }
+      if showEmpty, let records, visible.isEmpty, !failed {
+        let filtered = hasOtherDownloads || !records.isEmpty
+        ParkEmptyStateView(
+          icon: "arrow.down.to.line",
+          title: tr(filtered ? "没有符合条件的作品" : "没有下载任务"),
+          subtitle: tr(filtered ? "调整搜索或筛选条件试试" : "在作品详情页点击下载按钮，下载后可离线阅读或观看\n也可以导入本地的 CBZ / ZIP 漫画")
+        )
+        .listRowBackground(Color.clear)
+      }
       if failed {
         Text(tr("加载失败")); Button(tr("重试")) { retry += 1 }
       }

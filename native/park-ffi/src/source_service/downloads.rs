@@ -228,9 +228,11 @@ pub(super) fn checked(value: Value) -> Result<Value> {
             {
                 SourceFailure::FirewallBlocked
             }
-            Some("BLOCKED" | "HTTP") if value["error"]["status"] == 403 => {
-                SourceFailure::AccessDenied
-            }
+            Some("BLOCKED") => SourceFailure::AccessDenied,
+            Some("HTTP") if value["error"]["status"] == 403 => SourceFailure::AccessDenied,
+            Some("HTTP") if value["error"]["status"] == 401 => SourceFailure::LoginRequired,
+            Some("HTTP") if value["error"]["status"] == 404 => SourceFailure::NotFound,
+            Some("NOT_FOUND") => SourceFailure::NotFound,
             Some("TIMEOUT") => SourceFailure::Timeout,
             Some("LIMIT") => SourceFailure::Limit,
             Some("NETWORK") if value["error"]["diagnostics"]["reason"] == "DNS" => {
@@ -298,6 +300,21 @@ impl ChapterJob<'_> {
         )
         .map_err(|_| SourceFailure::Storage)
     }
+    fn progress(&self, done: u64, total: u64, bytes: u64) -> Result<()> {
+        self.request.check().map_err(|_| SourceFailure::Cancelled)?;
+        let mut db = self.store.lock().map_err(storage)?;
+        queue::record_progress(
+            &mut db,
+            self.source,
+            self.work,
+            self.chapter,
+            self.selection,
+            done,
+            total,
+            bytes,
+        )
+        .map_err(|_| SourceFailure::Storage)
+    }
     fn call(&self, method: &str, args: &[Value]) -> Result<Value> {
         let (_, value) = self.service.catalog.invoke(
             self.source,
@@ -353,6 +370,16 @@ impl ChapterJob<'_> {
             .partition(self.source, Purpose::Media)
             .map_err(|_| SourceFailure::Storage)?;
         let token = self.request.cancelled.child_token();
+        let last_report = std::sync::Mutex::new(None::<std::time::Instant>);
+        let report = |bytes, done, total| {
+            let mut last = last_report.lock().map_err(|_| park_media::Error::Storage)?;
+            if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) || done == total {
+                self.progress(done, total, bytes)
+                    .map_err(|_| park_media::Error::Storage)?;
+                *last = Some(std::time::Instant::now());
+            }
+            Ok(())
+        };
         let part = host.runtime.block_on(async {
             let save = park_media::download::save_with_browser(
                 host.transport.clone(),
@@ -365,6 +392,8 @@ impl ChapterJob<'_> {
                 self.source,
                 host.browser.clone(),
                 &token,
+                self.selection
+                    .map(|_| &report as park_media::download::MediaProgress<'_>),
             );
             tokio::pin!(save);
             if let Some(selection) = self.selection {
@@ -392,12 +421,17 @@ impl ChapterJob<'_> {
             if part.parent() != Some(dir) {
                 return Err(queue::Error::Invalid);
             }
-            let file = dir.join(name);
+            let final_name = part
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".part"))
+                .unwrap_or(name);
+            let file = dir.join(final_name);
             io(fs::rename(&part, &file))?;
             let mut size = io(file.metadata())?.len();
-            if name.ends_with(".m3u8") {
-                for asset in
-                    crate::offline::local_playlist(dir, name).map_err(|_| queue::Error::Invalid)?
+            if final_name.ends_with(".m3u8") {
+                for asset in crate::offline::local_playlist(dir, final_name)
+                    .map_err(|_| queue::Error::Invalid)?
                 {
                     size = size
                         .checked_add(io(fs::metadata(asset))?.len())
@@ -466,6 +500,8 @@ impl ChapterJob<'_> {
             }
             Ok(())
         })?;
+        self.progress(0, pages.len() as u64, 0)?;
+        let counters = std::sync::Mutex::new((0u64, 0u64, std::time::Instant::now()));
         let cursor = AtomicUsize::new(0);
         let cancel = self.request.cancelled.child_token();
         let results = std::thread::scope(|threads| {
@@ -483,7 +519,20 @@ impl ChapterJob<'_> {
                         }
                         let item = self.image(&chapter, &dir, index, legacy[index], &cancel);
                         match item {
-                            Ok((name, bytes)) => result.push((index, name, bytes)),
+                            Ok((name, bytes)) => {
+                                result.push((index, name, bytes));
+                                let mut count =
+                                    counters.lock().map_err(|_| SourceFailure::Storage)?;
+                                count.0 += 1;
+                                count.1 += bytes;
+                                if count.0 == 1
+                                    || count.0 == pages.len() as u64
+                                    || count.2.elapsed() >= Duration::from_millis(500)
+                                {
+                                    self.progress(count.0, pages.len() as u64, count.1)?;
+                                    count.2 = std::time::Instant::now();
+                                }
+                            }
                             Err(e) => {
                                 cancel.cancel();
                                 return Err(e);
@@ -606,7 +655,9 @@ impl SourceService {
             match queue::plan(&db, &source, &work) {
                 Ok(plan) => plan,
                 Err(_) => {
-                    let _ = queue::record_failure(&mut db, &source, &work, None);
+                    if !request.cancelled.is_cancelled() {
+                        let _ = queue::record_failure(&mut db, &source, &work, None, "STORAGE");
+                    }
                     return Err(SourceFailure::Storage);
                 }
             }
@@ -628,16 +679,20 @@ impl SourceService {
                     selection,
                     request: &request,
                 };
-                let (bytes, video) = match plan.media.as_str() {
-                    "comic" => (job.comic(title, pages.clamp(1, 8) as usize)?, None),
-                    "novel" => (job.novel()?, None),
-                    "video" => {
-                        let (size, path) = job.video(&plan)?;
-                        (size, Some(path))
-                    }
-                    "bundle" => (job.bundle(&plan)?, None),
-                    _ => return Err(SourceFailure::Unsupported),
-                };
+                let (bytes, video) = retry_transfer(&request, || {
+                    // 每次重试都核对暂停、删除和换线，不能用旧计划重新排队。
+                    job.write(|_| Ok(()))?;
+                    Ok(match plan.media.as_str() {
+                        "comic" => (job.comic(title, pages.clamp(1, 8) as usize)?, None),
+                        "novel" => (job.novel()?, None),
+                        "video" => {
+                            let (size, path) = job.video(&plan)?;
+                            (size, Some(path))
+                        }
+                        "bundle" => (job.bundle(&plan)?, None),
+                        _ => return Err(SourceFailure::Unsupported),
+                    })
+                })?;
                 request.check().map_err(|_| SourceFailure::Cancelled)?;
                 let mut db = store.lock().map_err(storage)?;
                 complete = queue::finish_chapter(
@@ -653,9 +708,16 @@ impl SourceService {
             }
             Ok(complete)
         })();
-        if result.is_err() && !request.cancelled.is_cancelled() {
+        if let Err(error) = &result {
+            if request.cancelled.is_cancelled() {
+                return Err(SourceFailure::Cancelled);
+            }
             let mut db = store.lock().map_err(storage)?;
-            if !queue::record_failure(&mut db, &source, &work, selection)
+            if matches!(error, SourceFailure::Cancelled) {
+                return Ok(false);
+            }
+            let code = source_failure_code(error);
+            if !queue::record_failure(&mut db, &source, &work, selection, code)
                 .map_err(|_| SourceFailure::Storage)?
             {
                 // 书库已接受其他窗口的选择，由调度器领取最新任务。
@@ -663,5 +725,98 @@ impl SourceService {
             }
         }
         result
+    }
+}
+
+/// Android 下载由前台服务持有，等待期间保留任务状态和工作锁，取消立即退出。
+pub(super) fn retry_transfer<T>(
+    request: &Request,
+    mut run: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut retries = 0;
+    loop {
+        request.check().map_err(|_| SourceFailure::Cancelled)?;
+        match run() {
+            Err(
+                SourceFailure::Network
+                | SourceFailure::Connection
+                | SourceFailure::Dns
+                | SourceFailure::Timeout
+                | SourceFailure::ReceiveTimeout
+                | SourceFailure::Unavailable,
+            ) if cfg!(target_os = "android") && retries < 5 => {
+                for _ in 0..(10 << retries) {
+                    request.check().map_err(|_| SourceFailure::Cancelled)?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                retries += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+pub(super) fn source_failure_code(error: &SourceFailure) -> &'static str {
+    match error {
+        SourceFailure::Network => "NETWORK",
+        SourceFailure::Connection => "CONNECTION",
+        SourceFailure::ReceiveTimeout => "RECEIVE_TIMEOUT",
+        SourceFailure::FirewallBlocked => "FIREWALL_BLOCKED",
+        SourceFailure::Unavailable => "UNAVAILABLE",
+        SourceFailure::Cancelled => "CANCELLED",
+        SourceFailure::Unsupported => "UNSUPPORTED",
+        SourceFailure::Storage => "STORAGE",
+        SourceFailure::LoginRequired => "LOGIN_REQUIRED",
+        SourceFailure::Configuration => "CONFIGURATION",
+        SourceFailure::ConfirmationRequired => "CONFIRMATION_REQUIRED",
+        SourceFailure::Timeout => "TIMEOUT",
+        SourceFailure::Parse => "PARSE",
+        SourceFailure::Dns => "DNS",
+        SourceFailure::Limit => "LIMIT",
+        SourceFailure::AccessDenied => "ACCESS_DENIED",
+        SourceFailure::NotFound => "NOT_FOUND",
+    }
+}
+
+#[cfg(test)]
+mod request_failure_tests {
+    use super::*;
+
+    fn response(code: &str, status: Option<u16>) -> Result<Value> {
+        checked(json!({"ok": false, "error": {"code": code, "status": status}}))
+    }
+
+    #[test]
+    fn ordinary_http_failures_are_not_confirmation_requests() {
+        assert!(matches!(
+            response("HTTP", Some(401)),
+            Err(SourceFailure::LoginRequired)
+        ));
+        assert!(matches!(
+            response("HTTP", Some(403)),
+            Err(SourceFailure::AccessDenied)
+        ));
+        assert!(matches!(
+            response("BLOCKED", Some(403)),
+            Err(SourceFailure::AccessDenied)
+        ));
+        // Some plugins report a known denial without duplicating the HTTP code.
+        assert!(matches!(
+            response("BLOCKED", None),
+            Err(SourceFailure::AccessDenied)
+        ));
+        assert!(matches!(
+            response("HTTP", Some(404)),
+            Err(SourceFailure::NotFound)
+        ));
+        assert!(matches!(
+            response("NOT_FOUND", None),
+            Err(SourceFailure::NotFound)
+        ));
+        assert!(matches!(response("PARSE", None), Err(SourceFailure::Parse)));
+        assert!(matches!(
+            response("HTTP", None),
+            Err(SourceFailure::Unavailable)
+        ));
     }
 }

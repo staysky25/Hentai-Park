@@ -1,13 +1,15 @@
 // 读取作品详情和章节。验证完成后按当前作品及失败阶段恢复读取，避免重复加载已成功的内容。
-import { CombinedTagSearch, DetailTag, DetailTagActions } from './detail-tag-actions.js';
+import { selectAlbum } from '../voice-timeline.js';
+import { useResultFilters } from '../result-filters.js';
+import { DetailTags, DetailTagActions } from './detail-tag-actions.js';
 import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { EmptyState, StatusMessage, showToast } from '@hentai-park/design-system';
 import { workIdentityKey, type WorkTag } from '@hentai-park/domain-model';
 import { api, type ApiChapter } from '../api.js';
 import { SourceNames, navigateClick } from '../app/app-context.js';
-import { mediaLabels } from '../browse-ui.js';
+import { NavigationIcon, mediaLabels, workCoverAspect } from '../browse-ui.js';
 import { CategoryEditor, ChapterDownloads } from '../collection-controls.js';
-import { WorkDetails, WorkFacts } from '../content-controls.js';
+import { WorkAuthors, WorkDetails, WorkFacts } from '../content-controls.js';
 import { CoverImage } from '../cover-image.js';
 import { MetadataCodeSearch } from '../ranking-search.js';
 import { GameResources, TavernSourcePanel } from '../extended-pages.js';
@@ -24,19 +26,6 @@ import {
   // 确认目录失败是否具备原地验证能力。
   verificationIdOf,
 } from '../source-login-controls.js';
-
-const NAMESPACE_LABELS: Record<string, string> = {
-  female: '女性标签',
-  male: '男性标签',
-  artist: '画师 / 作者',
-  group: '社团',
-  parody: '原作',
-  character: '角色',
-  language: '语言',
-  cosplayer: '出演',
-  mixed: '混合',
-  other: '其他标签',
-};
 
 function WorkIdentityActions({ title, id, code, address }: {
   title: string; id: string; code: unknown; address?: string;
@@ -151,10 +140,13 @@ export function WorkPage({
 
   const work = state.data?.[0];
   const chapters = [...(state.data?.[1]?.items ?? []), ...extra];
+  const voiceFilter = useResultFilters(JSON.stringify([source, id]), Boolean(work?.voiceRoot), false);
+  const visibleChapters = voiceFilter.directory(chapters, work?.voiceLanguageStatus);
   const requested = requestedChapter ? chapters.find(row => row.chapterId === requestedChapter) : undefined;
   const confirmed = Boolean(work && work.source === source && work.workId === id && !state.refreshing && !state.error);
   const updateRead = useOpenedSubscription(confirmed && (!requestedChapter || Boolean(requested)));
   const kind = work?.mediaKind;
+  const coverAspect = work && (work.capabilities.metadataOnly && !work.coverAspect ? 1.5 : workCoverAspect(work));
   const playback = kind === 'video' || kind === 'voice';
   const webVideoOnly = playback && work?.capabilities.webVideo === true && work.capabilities.videos !== true;
   const canRead = Boolean(
@@ -196,6 +188,11 @@ export function WorkPage({
       ? '/work/' + [source, id].map(encodeURIComponent).join('/') + '?directory=' + encodeURIComponent(chapter.chapterId)
       : (chapter.nodeType ? (['audio', 'video'].includes(chapter.nodeType) ? '/watch/' : '/read/') : playback ? '/watch/' : '/read/') +
         [source, id, chapter.chapterId].map(encodeURIComponent).join('/');
+  const openChapter = (event: React.MouseEvent<HTMLAnchorElement>, chapter: Pick<ApiChapter,"chapterId"|"nodeType">) => {
+    if (kind==='voice' && chapter.nodeType!=='directory' && !event.metaKey && !event.ctrlKey)
+      selectAlbum(source,id,visibleChapters);
+    navigateClick(event,navigate,chapterHref(chapter));
+  };
   const requestedHref = confirmed && requested && readable(requested) ? chapterHref(requested) : undefined;
   useEffect(() => {
     if (requestedHref) navigate(requestedHref, true);
@@ -214,7 +211,10 @@ export function WorkPage({
     }
   };
 
-  const renderTag = (tag: WorkTag, index: number) => <DetailTag key={index} tag={tag} navigate={navigate} more={() => setActiveTag(tag)} />;
+  const tags = work && <DetailTags key={workIdentityKey({source,id})} tags={work.tags ?? []}
+    maxTerms={work.tagSearchMaxTerms} maxLength={work.tagSearchMaxLength} navigate={navigate} more={setActiveTag}
+    authors={(Array.isArray(work.authors) && work.authors.length > 0) || work.authorSearch
+      ? <WorkAuthors work={work} source={source} navigate={navigate} /> : null} />;
   const tagSheet = activeTag && <DetailTagActions key={JSON.stringify(activeTag)} tag={activeTag}
     subscribable={work?.capabilities.subscriptionUpdates === true} navigate={navigate} close={() => setActiveTag(undefined)} />;
 
@@ -287,20 +287,17 @@ export function WorkPage({
         {message ? <p role="status">{message}</p> : null}
         {updateRead.error ? <button className="chip" onClick={updateRead.retry}>{t('标为已读')}</button> : null}
         {tagSheet}
-        <CombinedTagSearch key={workIdentityKey({source,id})} tags={work.tags ?? []} maxTerms={work.tagSearchMaxTerms} maxLength={work.tagSearchMaxLength} navigate={navigate} />
+        {tags}
         {renderArticleReader([source, id, firstReadable.chapterId].map(encodeURIComponent))}
         <details className="detail-secondary">
           <summary>{t('更多')}</summary>
           <CategoryEditor source={source} workId={id} title={work.title} />
-          <div className="tag-row">
-            {(work.tags ?? []).map(renderTag)}
-          </div>
           <WorkIdentityActions key={workIdentityKey({ source, id })} title={work.title} id={id} code={work.workCode} address={work.sourceUrl} />
           {chapters.length > 1 ? (
             <ul className="chapter-list">
               {chapters.map((chapter) => (
                 <li key={chapter.chapterId}>
-                  <a href={chapterHref(chapter)} onClick={(event) => navigateClick(event, navigate, chapterHref(chapter))}>
+                  <a href={chapterHref(chapter)} onClick={(event) => openChapter(event, chapter)}>
                     {chapter.title}
                   </a>
                 </li>
@@ -351,13 +348,6 @@ export function WorkPage({
     );
   }
 
-  const groupedTags = new Map<string, WorkTag[]>();
-  for (const tag of work?.tags ?? []) {
-    const ns = tag.namespace || 'other';
-    groupedTags.set(ns, [...(groupedTags.get(ns) ?? []), tag]);
-  }
-  const hasMultipleNamespaces = groupedTags.size > 1 || (groupedTags.size === 1 && !groupedTags.has('other'));
-
   return (
     <>
       <a
@@ -376,10 +366,14 @@ export function WorkPage({
                 'detail-layout work-overview detail-' +
                 work.mediaKind +
                 (work.capabilities.metadataOnly ? ' detail-metadata detail-category-' + work.category : '') +
-                (!work.coverAuthorization ? ' without-cover' : '')
+                (!work.coverAuthorization ? ' without-cover' : '') +
+                (coverAspect && coverAspect > 1.15 ? ' wide-cover' : '')
               }
             >
-              <div className={'detail-cover ' + (!work.coverAuthorization ? 'cover-empty' : '')}>
+              <div
+                className={'detail-cover ' + (!work.coverAuthorization ? 'cover-empty' : '')}
+                style={{ aspectRatio: coverAspect }}
+              >
                 {work.coverAuthorization ? (
                   <CoverImage
                     authorization={work.coverAuthorization}
@@ -396,13 +390,23 @@ export function WorkPage({
               </div>
 
               <div className="work-overview-content">
-                <h1>{work.title}</h1>
-                <p className="chapter-state" style={{ overflowWrap: 'anywhere' }}>
-                  {t('来源：')}
-                  {sourceNames[work.source] ?? work.source}
-                  {t(' · 编号：')}
-                  {typeof work.workCode === 'string' && work.workCode ? work.workCode : work.workId}
-                </p>
+                <div className="work-heading">
+                  <h1>{work.title}</h1>
+                  {typeof work.subtitle === 'string' && work.subtitle && work.subtitle !== work.title && (
+                    <p className="chapter-state">{work.subtitle}</p>
+                  )}
+                  <p className="chapter-state" style={{ overflowWrap: 'anywhere' }}>
+                    {t('来源：')}
+                    <a
+                      href={'/source/' + encodeURIComponent(work.source)}
+                      onClick={(event) => navigateClick(event, navigate, '/source/' + encodeURIComponent(work.source))}
+                    >
+                      {sourceNames[work.source] ?? work.source}
+                    </a>
+                    {t(' · 编号：')}
+                    {typeof work.workCode === 'string' && work.workCode ? work.workCode : work.workId}
+                  </p>
+                </div>
                 {Array.isArray(work.actors) && work.actors.length ? (
                   <p>
                     {t('出演：')}
@@ -418,7 +422,7 @@ export function WorkPage({
                     <a
                       className="primary-link"
                       href={chapterHref(primaryChapter)}
-                      onClick={(event) => navigateClick(event, navigate, chapterHref(primaryChapter))}
+                      onClick={(event) => openChapter(event, primaryChapter)}
                     >
                       {primaryChapter.nodeType && !['audio', 'video'].includes(primaryChapter.nodeType)
                         ? t('查看附件')
@@ -435,7 +439,8 @@ export function WorkPage({
                   ) : null}
                   {canDownload ? (
                     <a className="secondary-link" href="#chapter-downloads">
-                      {t('选择章节下载')}
+                      <span className="mobile-browse-only"><NavigationIcon name="/downloads" /></span>
+                      <span className="browse-action-label">{t('选择章节下载')}</span>
                     </a>
                   ) : null}
                   {!work.capabilities.metadataOnly ? (
@@ -476,7 +481,7 @@ export function WorkPage({
             </section>
 
             <section className="detail-body">
-              {work.summary?.trim() ? (
+              {work.summary?.trim() && work.summary !== work.subtitle ? (
                 <details className="detail-summary" open>
                   <summary>{t('简介')}</summary>
                   <p className="lead">{work.summary}</p>
@@ -484,24 +489,7 @@ export function WorkPage({
                 </details>
               ) : null}
 
-              {hasMultipleNamespaces ? (
-                <div style={{ display: 'grid', gap: 12, marginBlock: 16 }}>
-                  {[...groupedTags.entries()].map(([ns, tags]) => (
-                    <div key={ns} style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
-                      <small className="muted" style={{ minWidth: 72, fontWeight: 600 }}>
-                        {t(NAMESPACE_LABELS[ns] ?? ns)}
-                      </small>
-                      <div className="tag-row" style={{ margin: 0, flex: 1 }}>
-                        {tags.map(renderTag)}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="tag-row">
-                  {(work.tags ?? []).map(renderTag)}
-                </div>
-              )}
+              {tags}
 
               <details className="detail-secondary">
                 <summary>{t('更多')}</summary>
@@ -511,7 +499,6 @@ export function WorkPage({
             </section>
 
             {tagSheet}
-            <CombinedTagSearch key={workIdentityKey({source,id})} tags={work.tags ?? []} maxTerms={work.tagSearchMaxTerms} maxLength={work.tagSearchMaxLength} navigate={navigate} />
 
             {!work.capabilities.metadataOnly &&
             !webVideoOnly &&
@@ -531,12 +518,13 @@ export function WorkPage({
                     {directory ? <span>{t(' / 当前目录')}</span> : null}
                   </nav>
                 ) : null}
-                {chapters.length ? (
+                {voiceFilter.controls}
+                {visibleChapters.length ? (
                   <ChapterDownloads
                     key={workIdentityKey({ source, id }) + ':' + (directory ?? '')}
                     source={source}
                     workId={id}
-                    chapters={chapters}
+                    chapters={visibleChapters}
                     isVideo={kind === 'video'}
                     allowDownload={canDownload}
                     hasMore={Boolean(cursor)}
@@ -544,7 +532,7 @@ export function WorkPage({
                       readable(chapter) || chapter.nodeType === 'directory' ? (
                         <a
                           href={chapterHref(chapter)}
-                          onClick={(event) => navigateClick(event, navigate, chapterHref(chapter))}
+                          onClick={(event) => openChapter(event, chapter)}
                         >
                           <span>{chapter.title}</span>
                           <span className="chapter-state">

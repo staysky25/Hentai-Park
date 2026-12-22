@@ -65,7 +65,7 @@ internal fun DetailComments(source: String, id: String, detail: JSONObject, site
             val options=JSONObject().put("page",page.page+1).put("cursor",page.cursor ?: JSONObject.NULL)
                 .put("sort",page.order).put("parentId",page.parent ?: JSONObject.NULL)
                 .put("context",JSONObject().put("url",detail.optString("url")))
-            val result=JSONObject(reader.read(context,prefs.proxy){ service,request ->
+            val result=JSONObject(reader.read(context){ service,request ->
                 service.browse(source,BrowseMethod.COMMENTS,JSONArray().put(id).put(options).toString(),request)
             })
             val reset=result.optBoolean("reset")
@@ -109,6 +109,7 @@ internal fun DetailComments(source: String, id: String, detail: JSONObject, site
                 }
                 PullToRefreshBox(isRefreshing=page.pulling,
                     onRefresh={page.refresh(page.order, fromPull=true)}, modifier=Modifier.fillMaxSize()) {
+                    val initialLoad = page.loading && page.rows.isEmpty() && !page.pulling
                     LazyColumn(state=page.list,modifier=Modifier.fillMaxSize(),
                         contentPadding=PaddingValues(start = ParkGap.page, end = ParkGap.page, bottom = ParkGap.page),
                         verticalArrangement=Arrangement.spacedBy(ParkGap.m)) {
@@ -129,12 +130,13 @@ internal fun DetailComments(source: String, id: String, detail: JSONObject, site
                             }
                         }
                         item { when {
-                            page.loading -> { if(!page.pulling) CircularProgressIndicator() }
+                            page.loading -> if (!page.pulling && !initialLoad) InlineLoading()
                             page.failure!=null -> SourceReadFailure(source,page.failure!!,prefs){ if(page.more)page.request() else page.refresh(page.order) }
                             page.more -> TextButton(onClick={page.request()}){Text(prefs.tr("加载更多"))}
                             page.rows.isEmpty() -> Text(prefs.tr("暂无评论"))
                         } }
                     }
+                    if (initialLoad) PageLoading()
                 }
             }
         }

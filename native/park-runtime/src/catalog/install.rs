@@ -24,6 +24,68 @@ pub fn release(input: &str) -> Result<[u64; 3], Error> {
     }
     Ok(numbers)
 }
+
+/// Validate the protocol and the app-version range declared by a plugin.
+/// `maxAppVersion` is an exclusive upper bound so a plugin can target a
+/// release line with `maxAppVersion: "0.19.0"`.
+pub fn compatible_manifest(manifest: &Value, app: &str, api: u64) -> Result<(), Error> {
+    if manifest["apiVersion"].as_u64() != Some(api) {
+        return Err(Error::Incompatible);
+    }
+    let current = release(app)?;
+    let minimum = release(manifest["minAppVersion"].as_str().ok_or(Error::Config)?)?;
+    let maximum = manifest
+        .get("maxAppVersion")
+        .filter(|value| !value.is_null())
+        .map(|value| value.as_str().ok_or(Error::Config))
+        .transpose()?
+        .map(release)
+        .transpose()?;
+    if maximum.is_some_and(|maximum| maximum <= minimum) {
+        return Err(Error::Config);
+    }
+    if current < minimum || maximum.is_some_and(|maximum| current >= maximum) {
+        return Err(Error::Incompatible);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn manifest(min: &str, max: Option<&str>) -> Value {
+        let mut value = json!({"apiVersion": 2, "minAppVersion": min});
+        if let Some(max) = max {
+            value["maxAppVersion"] = json!(max);
+        }
+        value
+    }
+
+    #[test]
+    fn accepts_versions_inside_an_exclusive_upper_bound() {
+        assert!(compatible_manifest(&manifest("0.17.0", Some("0.19.0")), "0.17.3", 2).is_ok());
+        assert!(compatible_manifest(&manifest("0.17.3", Some("0.19.0")), "0.17.3", 2).is_ok());
+        assert!(compatible_manifest(&manifest("0.17.0", None), "1.0.0", 2).is_ok());
+    }
+
+    #[test]
+    fn rejects_the_upper_bound_and_invalid_ranges() {
+        assert_eq!(
+            compatible_manifest(&manifest("0.17.0", Some("0.17.3")), "0.17.3", 2),
+            Err(Error::Incompatible)
+        );
+        assert_eq!(
+            compatible_manifest(&manifest("0.18.0", Some("0.17.0")), "0.17.3", 2),
+            Err(Error::Config)
+        );
+        assert_eq!(
+            compatible_manifest(&manifest("0.17.0", Some("0.19.0")), "0.17.3", 3),
+            Err(Error::Incompatible)
+        );
+    }
+}
 pub struct PluginPreview {
     pub manifest: Value,
     pub sha256: String,
@@ -32,6 +94,55 @@ pub struct PluginPreview {
     pub existing: Option<Value>,
     code: String,
 }
+
+impl PluginPreview {
+    // Local imports use an empty URL in the personal source registry. Built-in
+    // restores also have an empty URL, but retain their trusted origin.
+    pub fn resets_private_state(&self, origin: &str) -> bool {
+        origin == "url"
+            && self.url.is_empty()
+            && self.repository_url.is_none()
+            && self.existing.is_some()
+    }
+
+    pub fn validate_origin(&self, origin: &str) -> Result<(), Error> {
+        let Some(old) = self.existing.as_ref() else {
+            return match origin {
+                "url" | "builtin" => Ok(()),
+                _ => Err(Error::Config),
+            };
+        };
+        let official = park_storage::plugins::is_official(old);
+        if origin == "builtin" && official {
+            // The explicit restore operation may return to an older bundled version.
+            return Ok(());
+        }
+        let current = release(old["version"].as_str().ok_or(Error::Config)?)?;
+        let next = release(self.manifest["version"].as_str().ok_or(Error::Config)?)?;
+        match origin {
+            "official" if official && next > current => Ok(()),
+            "url" if old["origin"] == "url" && next >= current => {
+                if self.resets_private_state(origin) {
+                    return Ok(());
+                }
+                let same_owner = match self.repository_url.as_deref() {
+                    Some(repo) => !repo.is_empty() && old["repositoryUrl"] == repo,
+                    None => {
+                        old["repositoryUrl"].is_null()
+                            && !self.url.is_empty()
+                            && old["url"] == self.url
+                    }
+                };
+                if same_owner {
+                    return Ok(());
+                }
+                Err(Error::Config)
+            }
+            _ => Err(Error::Config),
+        }
+    }
+}
+
 fn domains(manifest: &Value) -> Vec<String> {
     park_storage::cookies::declared_domains(manifest)
 }
@@ -42,7 +153,7 @@ impl SourceCatalog {
         address: &url::Url,
         login: bool,
         call: Invocation,
-    ) -> Result<park_net::SiteWindow, Error> {
+    ) -> Result<(park_net::SiteWindow, Value, String), Error> {
         let _lock = self.lock(false, &call)?;
         let list = registry(&self.root).map_err(|_| Error::Storage)?;
         let entry = list["sources"]
@@ -59,6 +170,7 @@ impl SourceCatalog {
             &self.polyfills,
             call,
         )?;
+        self.ensure_compatible(&manifest)?;
         if login
             && manifest["account"]["loginUrl"]
                 .as_str()
@@ -78,7 +190,9 @@ impl SourceCatalog {
         if !window.allowed(address) {
             return Err(Error::Config);
         }
-        Ok(window)
+        // Keep the login declaration and script identity from the same locked registry read.
+        let digest = entry["sha256"].as_str().ok_or(Error::Config)?;
+        Ok((window, manifest["account"].clone(), digest.to_owned()))
     }
 
     pub fn manual_read_window(
@@ -251,12 +365,36 @@ impl SourceCatalog {
     pub fn seed(
         &self,
         index: &Value,
-        asset: impl FnMut(&str) -> Option<Vec<u8>>,
+        mut asset: impl FnMut(&str) -> Option<Vec<u8>>,
         call: &Invocation,
     ) -> Result<(), Error> {
         let _lock = self.lock(true, call)?;
         self.warm.invalidate_all();
-        park_storage::plugins::seed(&self.root, index, asset).map_err(|_| Error::Storage)
+        let filtered = if let Some((app, api)) = self
+            .app_compatibility
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .clone()
+        {
+            let mut copy = index.clone();
+            if let Some(rows) = copy["sources"].as_array().cloned() {
+                let rows = rows
+                    .into_iter()
+                    .filter(|row| {
+                        let mut row = row.clone();
+                        if row.get("apiVersion").is_none() {
+                            row["apiVersion"] = copy["apiVersion"].clone();
+                        }
+                        crate::compatible_manifest(&row, &app, api).is_ok()
+                    })
+                    .collect();
+                copy["sources"] = Value::Array(rows);
+            }
+            copy
+        } else {
+            index.clone()
+        };
+        park_storage::plugins::seed(&self.root, &filtered, &mut asset).map_err(|_| Error::Storage)
     }
     pub(super) fn lock(&self, exclusive: bool, call: &Invocation) -> Result<fs::File, Error> {
         let file = park_storage::recovery::gate_file(&self.root).map_err(|_| Error::Storage)?;
@@ -307,11 +445,10 @@ impl SourceCatalog {
             &self.polyfills,
             call.clone(),
         )?;
-        if manifest["apiVersion"].as_u64() != Some(api)
-            || release(manifest["minAppVersion"].as_str().ok_or(Error::Config)?)? > release(app)?
-        {
-            return Err(Error::Unsupported);
-        }
+        compatible_manifest(&manifest, app, api).map_err(|error| match error {
+            Error::Incompatible => Error::Unsupported,
+            other => other,
+        })?;
         release(manifest["version"].as_str().ok_or(Error::Config)?)?;
         let list = self.management(&call)?;
         let existing = list["sources"]
@@ -344,17 +481,7 @@ impl SourceCatalog {
         if snapshot.source != preview.existing {
             return Err(Error::Config);
         }
-        if origin == "official" {
-            let old = snapshot.source.as_ref().ok_or(Error::Config)?;
-            if !park_storage::plugins::is_official(old)
-                || release(old["version"].as_str().ok_or(Error::Config)?)?
-                    >= release(preview.manifest["version"].as_str().ok_or(Error::Config)?)?
-            {
-                return Err(Error::Config);
-            }
-        } else if !matches!(origin, "url" | "builtin") {
-            return Err(Error::Config);
-        }
+        preview.validate_origin(origin)?;
         let tmp = loop {
             call.check()?;
             if let Some(stage) =
@@ -364,8 +491,16 @@ impl SourceCatalog {
             }
             std::thread::sleep(Duration::from_millis(8));
         };
-        snapshot.stage(tmp.path()).map_err(|_| Error::Storage)?;
-        let mut state = snapshot.state.clone();
+        let reset = preview.resets_private_state(origin);
+        let mut scope = domains(&preview.manifest);
+        // The candidate must never see the previous owner's files, even in init().
+        // Keep the original journal untouched for optimistic commit and rollback.
+        let mut state = if reset {
+            json!({"data": {}, "settings": {}})
+        } else {
+            snapshot.stage(tmp.path()).map_err(|_| Error::Storage)?;
+            snapshot.state.clone()
+        };
         let restored = state
             .as_object_mut()
             .ok_or(Error::Storage)?
@@ -382,7 +517,6 @@ impl SourceCatalog {
             )
             .map_err(|_| Error::Storage)?;
         }
-        let scope = domains(&preview.manifest);
         let host = Rc::new(NativeHost::open(
             tmp.path(),
             key,
@@ -404,6 +538,18 @@ impl SourceCatalog {
         }
         engine.close(call.clone())?;
         let _lock = self.lock(true, &call)?;
+        if reset {
+            // Include dropped domains only in browser cleanup, never in plugin permissions.
+            let digest = snapshot
+                .source
+                .as_ref()
+                .and_then(|s| s["sha256"].as_str())
+                .ok_or(Error::Config)?;
+            let old = installed_manifest(&self.root, key, digest, &self.polyfills, call.clone())?;
+            scope.extend(domains(&old));
+            scope.sort_unstable();
+            scope.dedup();
+        }
         let list = registry(&self.root).map_err(|_| Error::Storage)?;
         let mut row = snapshot.source.clone().unwrap_or_else(
             || json!({"key":key,"order":list["sources"].as_array().unwrap().len(),"enabled":true}),

@@ -38,7 +38,9 @@ public sealed class SourceError : Exception
 
         var code = element.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString()! : "PARSE";
         var msg = element.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()! : code;
-        int? status = element.TryGetProperty("status", out var s) && s.TryGetInt32(out var sv) ? sv : null;
+        int? status = element.TryGetProperty("status", out var s)
+            && s.ValueKind == JsonValueKind.Number && s.TryGetInt32(out var sv)
+            && sv is >= 100 and <= 599 ? sv : null;
         var url = element.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String ? u.GetString() : null;
 
         var prms = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -67,7 +69,7 @@ public sealed record WorkIdentity(string Source, string Id)
     public string Uid => $"{Source}:{Id}";
 }
 
-public sealed record FeedChoice(string Value, string Label, string? Color = null);
+public sealed record FeedChoice(JsonValue Value, string Label, string? Color = null);
 
 public sealed record FilterOptionDef(
     string Key,
@@ -80,7 +82,17 @@ public sealed record FilterOptionDef(
     double Step = 1,
     double? Minimum = null,
     double? Maximum = null,
-    bool KeywordDependent = false);
+    bool KeywordDependent = false)
+{
+    public JsonArray? DefaultSelections { get; init; }
+
+    public void RestoreSelection(JsonObject filters)
+    {
+        // 旧版动态多选以单选值保存，保持其余条件及显式空数组不变。
+        if (Type == "multi" && filters[Key] is JsonValue value)
+            filters[Key] = new JsonArray(value.DeepClone());
+    }
+}
 
 public sealed record FeedDefinition(
     string Key,
@@ -114,7 +126,8 @@ public sealed record SourceCapabilities(
     bool Random = false,
     bool ResolveLink = false,
     bool MetadataSearch = false,
-    bool MetadataDetail = false, bool Interaction = false);
+    bool MetadataDetail = false, bool Interaction = false,
+    bool SearchSuggestions = false);
 
 public sealed record SiteInteraction(string Type, bool? Enabled, double? Rating, bool CanUnset);
 
@@ -125,6 +138,7 @@ public sealed record SourceManifest(
     string Name,
     string Version,
     string MinAppVersion,
+    string? MaxAppVersion,
     string Type,
     string Category,
     string Color,
@@ -163,6 +177,7 @@ public sealed record SourceManifest(
         var name = obj["name"]?.GetValue<string>() ?? key;
         var version = obj["version"]?.GetValue<string>() ?? "0.0.1";
         var minAppVersion = obj["minAppVersion"]?.GetValue<string>() ?? "0.9.0";
+        var maxAppVersion = obj["maxAppVersion"]?.GetValue<string>();
         var type = obj["type"]?.GetValue<string>() ?? "comic";
         var category = obj["category"]?.GetValue<string>() ?? "other";
         var color = obj["color"]?.GetValue<string>() ?? "#C96442";
@@ -200,7 +215,8 @@ public sealed record SourceManifest(
             var dt = decObj["type"]?.GetValue<string>() ?? string.Empty;
             var dk = decObj["key"]?.GetValue<string>() ?? string.Empty;
             var div = decObj["iv"]?.GetValue<string>() ?? string.Empty;
-            if (!string.IsNullOrEmpty(dt) && !string.IsNullOrEmpty(dk))
+            if (string.Equals(dt, "base-envelope", StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrEmpty(dt) && !string.IsNullOrEmpty(dk)))
                 decrypt = new ImageDecryptSpec(dt, dk, div);
         }
 
@@ -244,7 +260,8 @@ public sealed record SourceManifest(
             RankingOnly: obj["rankingOnly"]?.GetValue<bool>() ?? false,
             ResolveContentLink: Cap("resolveContentLink"), SearchLink: Cap("searchLink"),
             Thumbnails: Cap("thumbnails"), Random: Cap("random"), ResolveLink: Cap("resolveLink"),
-            MetadataSearch: Cap("metadataSearch"), MetadataDetail: Cap("metadataDetail"), Interaction: Cap("interaction"));
+            MetadataSearch: Cap("metadataSearch"), MetadataDetail: Cap("metadataDetail"), Interaction: Cap("interaction"),
+            SearchSuggestions: Cap("searchSuggestions"));
 
         var i18n = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
         if (obj["i18n"] is JsonObject i18nObj)
@@ -265,7 +282,7 @@ public sealed record SourceManifest(
         }
 
         return new SourceManifest(
-            key, name, version, minAppVersion, type, category, color, desc, homepage,
+            key, name, version, minAppVersion, maxAppVersion, type, category, color, desc, homepage,
             domains, linkPatterns, idPattern, defaultFeed, anonFeed, browseLayout,
             netMode, vpnHint, imgHeaders, decrypt, feeds, searchFilters, settings, caps, i18n,
             (JsonObject)obj.DeepClone());
@@ -296,7 +313,7 @@ public sealed record SourceManifest(
                 foreach (var c in valuesArr.OfType<JsonObject>())
                 {
                     choices.Add(new FeedChoice(
-                        c["value"]?.ToString() ?? string.Empty,
+                        c["value"] as JsonValue ?? JsonValue.Create(string.Empty),
                         c["label"]?.GetValue<string>() ?? string.Empty,
                         c["color"]?.GetValue<string>()));
                 }
@@ -310,7 +327,8 @@ public sealed record SourceManifest(
                 item["dynamic"]?.GetValue<bool>() ?? false,
                 ReadStringList(item["dependsOn"]), item["step"]?.GetValue<double>() ?? 1,
                 item["min"]?.GetValue<double>(), item["max"]?.GetValue<double>(),
-                item["keywordDependent"]?.GetValue<bool>() ?? false));
+                item["keywordDependent"]?.GetValue<bool>() ?? false)
+                { DefaultSelections = item["default"] as JsonArray });
         }
         return result;
     }
@@ -343,7 +361,7 @@ public sealed record WorkItem(
 {
     public string Uid => $"{Source}:{Id}";
 
-    public static WorkItem FromJson(string sourceKey, JsonObject obj, string fallbackMediaKind = "comic")
+    public static WorkItem FromJson(string sourceKey, JsonObject obj, string? sourceType = null)
     {
         var id = obj["id"]?.ToString() ?? string.Empty;
         var title = obj["title"]?.GetValue<string>() ?? string.Empty;
@@ -361,7 +379,7 @@ public sealed record WorkItem(
         var badgeColor = obj["badgeColor"]?.GetValue<string>();
         var duration = obj["duration"]?.ToString() ?? string.Empty;
         var uploaded = obj["uploaded"]?.GetValue<string>() ?? string.Empty;
-        var mediaKind = obj["mediaKind"]?.GetValue<string>() ?? fallbackMediaKind;
+        var mediaKind = obj["mediaKind"]?.GetValue<string>() ?? sourceType ?? "comic";
         var workCode = obj["workCode"]?.GetValue<string>();
         var uploader = obj["uploader"]?.GetValue<string>();
 
@@ -390,6 +408,8 @@ public sealed record WorkItem(
         var clone = (JsonObject)obj.DeepClone();
         clone["source"] = sourceKey;
         clone["id"] = id;
+        // 只保存可确定的类型，避免将缺少站点信息时的默认漫画类型写入书库。
+        if (sourceType is { Length: > 0 }) clone["mediaKind"] ??= sourceType;
         return new WorkItem(
             sourceKey, id, title, subtitle, cover, blurred, aspect, pages, rating, likes, views,
             language, category, badge, badgeColor, duration, uploaded, mediaKind, workCode,
@@ -412,6 +432,7 @@ public sealed record TagEntry(string Name, string Keyword, int? Count = null, Js
 public sealed record TagGroup(string Namespace, string Label, IReadOnlyList<TagEntry> Tags);
 public sealed record ChapterInfo(string Id, string Title)
 {
+    public IReadOnlyList<(string Id,string Name)> Subtitles { get; init; } = [];
     public static IReadOnlyList<ChapterInfo>? ReadDirectory(JsonObject work)
     {
         if (work["chapters"] is not JsonArray rows) return null;

@@ -11,6 +11,7 @@ using Park.Core.Localization;
 using Park.Core.Models;
 using Park.Core.Configuration;
 using Park.Engine.Sources;
+using Park.Engine.Runtime;
 
 namespace Park.App.Views;
 
@@ -31,6 +32,8 @@ internal static class AlbumViews
         bool loading = false;
         string? error = null;
         var request = new CancellationTokenSource();
+        var initialLoad = ParkKit.PageLoading();
+        initialLoad.Visibility = Visibility.Collapsed;
         var state = new StackPanel { Spacing = 14 };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -65,6 +68,8 @@ internal static class AlbumViews
         var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         Grid.SetRow(scroll, 2); root.Children.Add(scroll);
         scroll.Content = state;
+        Grid.SetRow(initialLoad, 2);
+        root.Children.Add(initialLoad);
 
         bool Matches(JsonObject row)
         {
@@ -113,7 +118,8 @@ internal static class AlbumViews
                     for (var index=0; index<count; index++)
                     {
                         var node = matching[index];
-                        var tile = PreviewTile(record.Manifest, node, row["locked"]?.GetValue<bool>() == true, row["coverBlurred"]?.GetValue<bool>()==true||node["coverBlurred"]?.GetValue<bool>()==true, title, OpenEntry);
+                        var tile = PreviewTile(record.Manifest, node, row["locked"]?.GetValue<bool>() == true, row["coverBlurred"]?.GetValue<bool>()==true||node["coverBlurred"]?.GetValue<bool>()==true, title, OpenEntry,
+                            (verification, ct) => SiteReview.ShowAsync(root, window, verification, ct));
                         if (index%settings.AlbumColumns==0) grid.RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto });
                         Grid.SetColumn(tile,index%settings.AlbumColumns); Grid.SetRow(tile,index/settings.AlbumColumns); grid.Children.Add(tile);
                     }
@@ -121,7 +127,9 @@ internal static class AlbumViews
                 card.Children.Add(grid); state.Children.Add(card);
             }
             if (visible.Count == 0 && string.IsNullOrWhiteSpace(error) && !loading) state.Children.Add(ParkKit.EmptyState("\uE721", L.Tr("没有结果"), record.Manifest.Name));
-            if (loading) state.Children.Add(new ProgressRing { IsActive = true, Width = 34, Height = 34 });
+            initialLoad.Visibility = loading && visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (loading && visible.Count > 0) state.Children.Add(new ProgressRing
+                { IsActive = true, Width = 24, Height = 24, HorizontalAlignment = HorizontalAlignment.Center });
             if (!loading && cursor is not null) state.Children.Add(ParkKit.TonalButton(L.Tr("加载更多"), "\uE74B", onClick: () => _ = LoadAsync(cursor)));
         }
 
@@ -133,7 +141,7 @@ internal static class AlbumViews
             {
                 var requestedPage = next is null ? 1 : pageNumber + 1;
                 var page = await AppHost.Instance.Sources.FetchAlbumAsync(sourceKey, scope, next, requestedPage, request.Token,
-                    (page, replay, token) => SiteReview.ShowAsync(root, window, page, replay, token));
+                    (page, token) => SiteReview.ShowAsync(root, window, page, token));
                 if (request.IsCancellationRequested) return;
                 foreach (var row in page.Items)
                 {
@@ -165,7 +173,8 @@ internal static class AlbumViews
         return root;
     }
 
-    private static FrameworkElement PreviewTile(SourceManifest manifest, JsonObject media, bool locked, bool forced, string title, Action open)
+    private static FrameworkElement PreviewTile(SourceManifest manifest, JsonObject media, bool locked, bool forced, string title,
+        Action open, ReviewSitePage review)
     {
         var image = new Image { Height = 170, Stretch = Stretch.UniformToFill };
         var url = media["preview"]?.ToString();
@@ -192,7 +201,9 @@ internal static class AlbumViews
         retry.Visibility = Visibility.Collapsed;
         tile.Children.Add(button);
         tile.Children.Add(retry);
-        var load=PrivatePreview.Bind(image,(refresh,ct)=>AppHost.Instance.Sources.FetchAlbumPreviewAsync(manifest.Key,preview,AppHost.Instance.Images,ct,refresh),forced,
+        // 仅在用户主动重试时提供验证，避免整屏预览并发请求弹窗。
+        var load=PrivatePreview.Bind(image,(refresh,ct)=>AppHost.Instance.Sources.FetchAlbumPreviewAsync(
+            manifest.Key, preview, AppHost.Instance.Images, ct, refresh, refresh ? review : null),forced,
             failed:value=>retry.Visibility=value?Visibility.Visible:Visibility.Collapsed);
         retry.Click+=(_,_)=>load(true);
         return tile;

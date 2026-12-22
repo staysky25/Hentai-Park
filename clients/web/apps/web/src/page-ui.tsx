@@ -30,13 +30,21 @@ export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: Rea
   const [state, setState] = useState<{ data?: T; loading: boolean; refreshing?: boolean; error?: unknown; keys: React.DependencyList; refreshKey?: unknown }>({ data: cached?.data as T | undefined, loading: cached?.data === undefined, refreshing: cached?.data !== undefined, keys, refreshKey });
   useEffect(() => { const retry = () => setAttempt((value) => value + 1); window.addEventListener('hp:retry-read', retry); return () => window.removeEventListener('hp:retry-read', retry); }, []);
   useEffect(() => { const resume = () => { if (state.loading || state.refreshing || state.error) { if (state.data !== undefined && !releaseDiscarded) setResumeRefresh(value=>value+1); else setAttempt(value=>value+1); } }; window.addEventListener('hp:resume-read', resume); return () => window.removeEventListener('hp:resume-read', resume); }, [state.loading, state.refreshing, state.error, state.data, Boolean(releaseDiscarded)]);
-  useEffect(() => { let active = true; let resolvedData: T | undefined; const abort = new AbortController(); setState(previous => { const data = !releaseDiscarded && sameKeys(previous.keys) ? previous.data : (cacheKey ? asyncCache.get(cacheKey)?.data as T | undefined : undefined); return { data, loading: data === undefined, refreshing: data !== undefined, keys, refreshKey }; }); void load(abort.signal).then((data) => { if (cacheKey) cacheAsync(cacheKey, data); if (active) { resolvedData = data; setState({ data, loading: false, refreshing: false, error: undefined, keys, refreshKey }); } else releaseDiscarded?.(data); }).catch((error) => { if (active) setState(previous => ({ data: !releaseDiscarded && sameKeys(previous.keys) ? previous.data : (cacheKey ? asyncCache.get(cacheKey)?.data as T | undefined : undefined), loading: false, refreshing: false, error, keys, refreshKey })); }); return () => { active = false; abort.abort(); if (resolvedData !== undefined) releaseDiscarded?.(resolvedData); }; }, [...deps, attempt, refreshKey, resumeRefresh]);
+  useEffect(() => { let active = true; let resolvedData: T | undefined; const abort = new AbortController(); setState(previous => { const data = !releaseDiscarded && sameKeys(previous.keys) ? previous.data : (cacheKey ? asyncCache.get(cacheKey)?.data as T | undefined : undefined); return { data, loading: data === undefined, refreshing: data !== undefined, keys, refreshKey }; }); void load(abort.signal).then((data) => { if (active) { if (cacheKey) cacheAsync(cacheKey, data); resolvedData = data; setState({ data, loading: false, refreshing: false, error: undefined, keys, refreshKey }); } else releaseDiscarded?.(data); }).catch((error) => { if (active) setState(previous => ({ data: !releaseDiscarded && sameKeys(previous.keys) ? previous.data : (cacheKey ? asyncCache.get(cacheKey)?.data as T | undefined : undefined), loading: false, refreshing: false, error, keys, refreshKey })); }); return () => { active = false; abort.abort(); if (resolvedData !== undefined) releaseDiscarded?.(resolvedData); }; }, [...deps, attempt, refreshKey, resumeRefresh]);
   if (!sameKeys(state.keys)) return {data:undefined,loading:true,refreshing:false,error:undefined};
   if (!Object.is(state.refreshKey,refreshKey)) { const data = releaseDiscarded ? undefined : state.data; return {data,loading:data===undefined,refreshing:data!==undefined,error:undefined}; }
   return state;
 }
 
 export function PageHeader({ title, description, children }: { title: string; description?: string; children?: ReactNode }) { return <section className="page-header"><div><h1>{title}</h1>{description ? <p>{description}</p> : null}</div>{children ? <div className="page-header-actions">{children}</div> : null}</section>; }
+export function PageLoading({ label = t('正在加载') }: { label?: string }) {
+  return (
+    <div className="page-loading" role="status" aria-label={label}>
+      <span className="inline-spinner" aria-hidden="true" />
+    </div>
+  );
+}
+
 /** 有明确读取上下文时就地重试，避免同时刷新页面上不相关的数据。 */
 export function StateView({ loading, error, empty, emptyDetail, emptyAction, skeleton = 'none', children, read }: {
   loading?: boolean; error?: unknown; empty?: boolean; emptyDetail?: string; emptyAction?: ReactNode;
@@ -65,7 +73,7 @@ export function StateView({ loading, error, empty, emptyDetail, emptyAction, ske
       );
     }
     if (skeleton && skeleton !== 'none') return <>{skeleton}</>;
-    return <StatusMessage title={t('正在加载')} />;
+    return <PageLoading />;
   }
   if (error) {
     const retry = read?.onRetry ?? (() => window.dispatchEvent(new Event('hp:retry-read')));

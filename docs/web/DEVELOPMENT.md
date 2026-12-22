@@ -26,6 +26,8 @@ Linux 原生运行还需 Playwright 系统库，可使用 `playwright install --
 
 纵向漫画阅读器在上方图片解码改变排版时，会把保存页重新对齐到视口。翻页控件直接写入所选页，滚轮、触摸、键盘或滚动条产生的正文滚动按实际可见页写入。在线章节和离线下载共用这套定位逻辑。
 
+Web 阅读页通过 `preferOffline=true` 优先查找已完成下载。服务端先检查屏蔽规则，再返回候选任务，浏览器通过已有的同源离线接口读取内容。预览、未完成任务和直播沿用在线路径，离线描述或文件读取失败时每章自动回退在线一次。直接打开 `/offline/` 仍只读本地文件，保留分卷播放与手动重试。
+
 所有测试、夹具、截图和验收产物仅放根 `test/`，不纳入 Git。根 `/test/` 规则与 Web 依赖、产物、数据忽略规则必须保留。
 
 存储页按数据所有者清理。首页卡片使用当前浏览器的 IndexedDB，清理封面会删除应用的具名封面缓存，并刷新后续封面请求的 URL。浏览器管理其 HTTP 缓存的实际回收时间。Service Worker 激活时只淘汰旧版应用外壳缓存。单站 Cookie 操作由 API 撤销该站在用的会话，再由插件宿主串行更新对应站点的 Cookie 分区。
@@ -45,9 +47,11 @@ docker compose -f clients/web/compose.yaml -f clients/web/compose.build.yaml up 
 
 ## 发布流水线
 
-从默认分支手动运行 `web-release.yml`。镜像版本取自 `clients/web/package.json`，与原生客户端独立。工作流先执行 Web 检查并构建 linux/amd64 镜像；启用发布后构建 linux/amd64 与 linux/arm64，并推送到 Docker Hub。可用架构以对应标签的镜像清单为准。
+从默认分支手动运行 `web-release.yml`。镜像版本取自 `clients/web/package.json`，与原生客户端独立。工作流先执行 Web 检查，再分别构建 linux/amd64 和 linux/arm64。关闭 `publish` 时只构建，不登录或推送。全平台发布通过 `release.yml` 调用同一个 `web-docker.yml`，候选阶段只检查，发布阶段使用已验收标签的源码。
 
-构建任务仅需仓库读取权限。发布任务在 `release` 环境中读取 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`，目标镜像由仓库变量 `DOCKERHUB_IMAGE` 指定。稳定版发布版本号和 `latest` 标签，每个构建附源码提交标签；固定部署产物使用镜像 digest。
+每个架构只构建一次，按摘要推送到 Docker Hub 和 GitHub Container Registry（GHCR）。两端各自合并架构清单，发布版本号和 `sha-<完整提交号>` 标签。稳定版同时更新两端的 `latest`，体验版须勾选 `prerelease`。工作流逐个核对同名标签的镜像索引和两种 Linux 架构。任一端失败时，全平台发布不会继续创建 GitHub Release。两个仓库的写入独立，重跑前应检查已推送的标签。
+
+Docker Hub 使用仓库变量 `DOCKERHUB_IMAGE` 和 `release` 环境中的 `DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`。GHCR 使用小写的 `ghcr.io/<仓库所有者>/<仓库名>`，通过 `GITHUB_TOKEN` 和 `packages: write` 授权。首次推送后检查包的可见性。需要匿名拉取时，将包设为 Public。已有同名包须授予此仓库的 Actions 写权限。
 
 ## 工程文档
 

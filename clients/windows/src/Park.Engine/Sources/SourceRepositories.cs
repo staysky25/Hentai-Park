@@ -10,13 +10,15 @@ using Park.Core.Models;
 
 namespace Park.Engine.Sources;
 
-public sealed record RepositoryItem(string Key, string Name, string Version, Uri RepositoryUrl, Uri Url, string? Sha256);
+public sealed record RepositoryItem(string Key, string Name, string Version, Uri RepositoryUrl, Uri Url, string? Sha256,
+    string? Category = null, string? Type = null, string? Description = null);
 
 public sealed partial class SourceManager
 {
     private sealed record Registration(RepositoryItem Item, string Digest, bool Removed, JsonObject? Manifest = null);
     private readonly SemaphoreSlim _installation = new(1, 1);
     private bool _registryDamaged;
+    private readonly List<Registration> _conflictingRegistrations = [];
     private readonly ConcurrentDictionary<string, Registration> _installed = new(StringComparer.Ordinal);
     private static string RegistryPath => Path.Combine(AppPaths.InstalledSourcesDir, "repositories.json");
     private static string ScriptFile(string digest) => Path.Combine(AppPaths.InstalledSourcesDir, digest + ".js");
@@ -38,13 +40,22 @@ public sealed partial class SourceManager
             var version = row.GetProperty("version").GetString() ?? "";
             var name = row.TryGetProperty("name", out var label) ? label.GetString() : key;
             var digest = row.TryGetProperty("sha256", out var hash) ? hash.GetString() : null;
+            var minApp = row.TryGetProperty("minAppVersion", out var minEl) ? minEl.GetString() : null;
+            var maxApp = row.TryGetProperty("maxAppVersion", out var maxEl) ? maxEl.GetString() : null;
+            var category = row.TryGetProperty("category", out var cat) && cat.ValueKind == JsonValueKind.String ? cat.GetString() : null;
+            var type = row.TryGetProperty("type", out var kind) && kind.ValueKind == JsonValueKind.String ? kind.GetString() : null;
+            var summary = row.TryGetProperty("description", out var desc) && desc.ValueKind == JsonValueKind.String ? desc.GetString() : null;
             var href = row.TryGetProperty("file", out var file) ? file.GetString() : row.GetProperty("url").GetString();
             if (!Regex.IsMatch(key, @"\A[A-Za-z0-9_-]{1,64}\z") || !keys.Add(key) ||
-                !Version.TryParse(version, out _) || string.IsNullOrWhiteSpace(href) ||
+                !Version.TryParse(version, out _) || minApp is null || !Version.TryParse(minApp, out var minimum) ||
+                (maxApp is not null && (!Version.TryParse(maxApp, out var maximum) || maximum <= minimum)) ||
+                minimum > Version.Parse(PublicContract.AppVersion) ||
+                (maxApp is not null && Version.Parse(PublicContract.AppVersion) >= Version.Parse(maxApp)) ||
+                string.IsNullOrWhiteSpace(href) ||
                 !Uri.TryCreate(index, href, out var url) || !ValidUrl(url) ||
                 !string.Equals(index.IdnHost, url.IdnHost, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException();
-            results.Add(new(key, name ?? key, version, index, url, digest));
+            results.Add(new(key, name ?? key, version, index, url, digest, category, type, summary));
         }
         return results;
     }
@@ -56,8 +67,15 @@ public sealed partial class SourceManager
         return ParseRepository(index, bytes).Where(CanInstall).ToList();
     }
 
+    // Cookie files share a case-insensitive namespace, even for removed registrations.
+    private bool HasKeyAlias(string key) =>
+        _conflictingRegistrations.Any(entry => StringComparer.OrdinalIgnoreCase.Equals(entry.Item.Key, key)) ||
+        _records.Keys.Concat(_installed.Keys).Any(existing =>
+            existing != key && StringComparer.OrdinalIgnoreCase.Equals(existing, key));
+
     private bool CanInstall(RepositoryItem item)
     {
+        if (HasKeyAlias(item.Key)) return false;
         if (_records.TryGetValue(item.Key, out var rec) && rec.IsBuiltIn) return false;
         if (!_installed.TryGetValue(item.Key, out var previous)) return true;
         return previous.Item.RepositoryUrl == item.RepositoryUrl &&
@@ -78,6 +96,11 @@ public sealed partial class SourceManager
         try { entries = JsonSerializer.Deserialize<Registration[]>(await File.ReadAllTextAsync(RegistryPath, ct)); }
         catch (JsonException) { _registryDamaged = true; return; }
         if (entries == null) { _registryDamaged = true; return; }
+        // Never choose the first of two ambiguous registrations based on file order.
+        var ambiguous = entries.Select(e => e?.Item?.Key).OfType<string>()
+            .GroupBy(key => key, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() > 1)
+            .Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var migrated = false;
         for (var i = 0; i < entries.Length; i++)
         {
@@ -89,6 +112,12 @@ public sealed partial class SourceManager
                 !Regex.IsMatch(item.Key, @"\A[A-Za-z0-9_-]{1,64}\z") ||
                 !ValidUrl(item.RepositoryUrl) || !ValidUrl(item.Url) || !Version.TryParse(item.Version, out _))
             { _registryDamaged = true; continue; }
+            if (ambiguous.Contains(item.Key) || HasKeyAlias(item.Key))
+            {
+                // Keep the records on disk without activating either conflicting script.
+                _conflictingRegistrations.Add(entry);
+                continue;
+            }
             if (_records.ContainsKey(item.Key)) continue;
             _installed[item.Key] = entry;
             if (entry.Removed) continue;
@@ -134,14 +163,18 @@ public sealed partial class SourceManager
         if (manifest.Key != item.Key || manifest.Version != item.Version ||
             manifest.RawManifest["apiVersion"] is not JsonValue api || !api.TryGetValue<int>(out var version) ||
             version != PublicContract.ApiVersion || !Version.TryParse(manifest.MinAppVersion, out var minimum) ||
-            minimum > Version.Parse(PublicContract.AppVersion))
+            minimum > Version.Parse(PublicContract.AppVersion) ||
+            manifest.MaxAppVersion is not null &&
+            (!Version.TryParse(manifest.MaxAppVersion, out var maximum) || maximum <= minimum ||
+             Version.Parse(PublicContract.AppVersion) >= maximum))
             throw new InvalidDataException();
     }
 
     private async Task RegisterAsync(Registration entry)
     {
         if (_registryDamaged) throw new InvalidDataException();
-        var entries = _installed.Values.Where(x => x.Item.Key != entry.Item.Key).Append(entry);
+        var entries = _installed.Values.Where(x => x.Item.Key != entry.Item.Key)
+            .Concat(_conflictingRegistrations).Append(entry);
         await AppPaths.WriteTextAtomicAsync(RegistryPath, JsonSerializer.Serialize(entries));
         _installed[entry.Item.Key] = entry;
     }
@@ -179,7 +212,7 @@ public sealed partial class SourceManager
 
     private void DeleteUnusedScript(string digest)
     {
-        if (_installed.Values.Any(x => !x.Removed && x.Digest == digest)) return;
+        if (_installed.Values.Concat(_conflictingRegistrations).Any(x => !x.Removed && x.Digest == digest)) return;
         try { File.Delete(ScriptFile(digest)); }
         catch (IOException) { /* A running reader can still hold the old file. */ }
         catch (UnauthorizedAccessException) { }

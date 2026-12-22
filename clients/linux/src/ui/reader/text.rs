@@ -108,8 +108,34 @@ fn load(
                 .build();
             let bar = row(6);
             margins(&bar, 6);
-            content.append(&bar);
+            let tool_rows = column(0);
+            tool_rows.append(&bar);
+            let strip = gtk::ScrolledWindow::builder()
+                .vscrollbar_policy(gtk::PolicyType::Never)
+                .child(&tool_rows)
+                .build();
+            content.append(&strip);
             content.append(&scroll);
+            let keys = gtk::EventControllerKey::new();
+            let page = scroll.downgrade();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            keys.connect_key_pressed(move |_, key, _, flags| {
+                let Some(view) = page.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if !flags.is_empty() {
+                    return glib::Propagation::Proceed;
+                }
+                let step = match key {
+                    gdk::Key::Left | gdk::Key::Page_Up => -1.,
+                    gdk::Key::Right | gdk::Key::Page_Down | gdk::Key::space => 1.,
+                    _ => return glib::Propagation::Proceed,
+                };
+                let adj = view.vadjustment();
+                adj.set_value(adj.value() + step * adj.page_size() * 0.9);
+                glib::Propagation::Stop
+            });
+            scroll.add_controller(keys);
             let size = gtk::SpinButton::with_range(12., 42., 1.);
             size.set_value(
                 app.pref("novelFontSize")
@@ -142,10 +168,62 @@ fn load(
                     .unwrap_or(0) as u32,
             );
             bar.append(&selector);
+            let assists = row(8);
+            margins(&assists, 6);
+            tool_rows.append(&assists);
+            let speed = gtk::SpinButton::with_range(0.4, 1.6, 0.1);
+            speed.set_value(app.pref_f64("novelSpeechRate").unwrap_or(0.5) * 2.);
+            assists.append(&label(&app.tr("朗读速度")));
+            assists.append(&speed);
+            let auto = gtk::ToggleButton::with_label(&app.tr("自动滚动"));
+            let pixels = gtk::SpinButton::with_range(10., 100., 5.);
+            pixels.set_value(app.pref_f64("novelAutoScroll").unwrap_or(30.));
+            pixels.set_tooltip_text(Some(&app.tr("自动滚动速度")));
+            assists.append(&auto);
+            assists.append(&pixels);
+            let stop_auto = auto.clone();
+            let target = scroll.downgrade();
+            glib::timeout_add_local(Duration::from_millis(100), move || {
+                let Some(view) = target.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if auto.is_active() {
+                    let a = view.vadjustment();
+                    if !view.is_mapped()
+                        || !view
+                            .root()
+                            .and_then(|r| r.downcast::<gtk::Window>().ok())
+                            .is_some_and(|w| w.is_active())
+                        || a.value() + a.page_size() >= a.upper() - 0.5
+                    {
+                        auto.set_active(false);
+                    } else {
+                        a.set_value(a.value() + pixels.value() / 10.);
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
             let speech: Rc<RefCell<Option<Child>>> = Rc::new(RefCell::new(None));
+            let watching = Rc::downgrade(&speech);
             let speak = gtk::Button::with_label(&app.tr("朗读"));
             speak.set_tooltip_text(Some(&app.tr("系统朗读")));
             bar.append(&speak);
+            let control = speak.downgrade();
+            let idle_label = app.tr("朗读");
+            glib::timeout_add_local(Duration::from_millis(500), move || {
+                let (Some(button), Some(speech)) = (control.upgrade(), watching.upgrade()) else {
+                    return glib::ControlFlow::Break;
+                };
+                let mut process = speech.borrow_mut();
+                if process
+                    .as_mut()
+                    .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+                {
+                    process.take();
+                    button.set_label(&idle_label);
+                }
+                glib::ControlFlow::Continue
+            });
             {
                 let speech = speech.clone();
                 let text = doc.text.clone();
@@ -157,8 +235,24 @@ fn load(
                         button.set_label(&app.tr("朗读"));
                         return;
                     }
-                    let spawn = |program: &str| Command::new(program).arg(&text).spawn().ok();
-                    let child = spawn("spd-say").or_else(|| spawn("espeak-ng"));
+                    stop_auto.set_active(false);
+                    let factor = speed.value();
+                    let child = Command::new("spd-say")
+                        .arg("-w")
+                        .arg("-r")
+                        .arg(((factor - 1.) * 100.).round().to_string())
+                        .arg("--")
+                        .arg(&text)
+                        .spawn()
+                        .or_else(|_| {
+                            Command::new("espeak-ng")
+                                .arg("-s")
+                                .arg((175. * factor).round().to_string())
+                                .arg("--")
+                                .arg(&text)
+                                .spawn()
+                        })
+                        .ok();
                     if let Some(child) = child {
                         *speech.borrow_mut() = Some(child);
                         button.set_label(&app.tr("停止朗读"));

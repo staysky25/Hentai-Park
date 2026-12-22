@@ -1,6 +1,5 @@
 use super::{encode, object, read_json, Error, Result, Scope};
 use crate::recovery;
-use flate2::read::MultiGzDecoder;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
@@ -34,6 +33,16 @@ fn store_json(root: &Path, name: &str, value: &Value) -> Result<()> {
         .map_err(|_| io::Error::other("backup_write"))?;
     Ok(())
 }
+/// Called under the recovery lock after replay. Leave unreadable files untouched.
+pub fn remove_legacy_proxy(root: &Path) -> Result<()> {
+    if let Ok(Some(Value::Object(mut settings))) = read_json(&root.join("settings.json")) {
+        if settings.remove("proxy").is_some() {
+            store_json(root, "settings.json", &settings.into())?;
+        }
+    }
+    Ok(())
+}
+
 /// 调用方持有恢复独占锁，逐键合并构成同一份配置的所有写入。
 pub fn set_preferences(
     root: &Path,
@@ -344,7 +353,7 @@ fn automatic_files(dir: &Path, cancelled: &impl Fn() -> bool) -> Result<Vec<(i64
             Err(Error::Invalid) => continue,
             Err(error) => return Err(error),
         };
-        let stream = BufReader::new(MultiGzDecoder::new(input));
+        let stream = BufReader::new(super::envelope::decode(input));
         if let Ok(h) = serde_json::from_reader::<_, Header>(stream) {
             if h.format == "parkbak" && h.version == 1 && h.origin == "automatic" {
                 files.push((h.created_at, p));

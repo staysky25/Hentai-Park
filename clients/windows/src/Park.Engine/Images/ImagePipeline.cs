@@ -65,7 +65,8 @@ public sealed class ImagePipeline
                             throw new SourceError("BLOCKED", "无效的图片地址");
                         bool anonymous = manifest is null || !PublicAddressValidator.HostInDomains(next.IdnHost, manifest.Domains) ||
                             !StringComparer.OrdinalIgnoreCase.Equals(primary.GetLeftPart(UriPartial.Authority), next.GetLeftPart(UriPartial.Authority));
-                        var bytes = await FetchConfiguredImageAsync(manifest, urls[i], actual.Headers, ct, anonymous).ConfigureAwait(false);
+                        var bytes = await FetchConfiguredImageAsync(manifest, urls[i], actual.Headers, ct, anonymous,
+                            primaryPage: i == 0).ConfigureAwait(false);
                         return NeedsComicPageTransform(actual)
                             ? await ComicPageImage.PrepareAsync(bytes, actual.Transform!.Segments, ct).ConfigureAwait(false)
                             : bytes;
@@ -85,16 +86,18 @@ public sealed class ImagePipeline
         SourceManifest? source,
         string url,
         IReadOnlyDictionary<string, string>? extraHeaders = null,
-        CancellationToken ct = default, bool anonymous = false)
+        CancellationToken ct = default, bool anonymous = false, bool refresh = false)
     {
         ct.ThrowIfCancellationRequested();
         var manifest = source is null ? null : await _imageManifest(source, ct).ConfigureAwait(false);
-        return await FetchConfiguredImageAsync(manifest, url, extraHeaders, ct, anonymous).ConfigureAwait(false);
+        return await FetchConfiguredImageAsync(manifest, url, extraHeaders, ct, anonymous, refresh: refresh).ConfigureAwait(false);
     }
 
-    // 章节与普通封面共用下载、解密和缓存，外站页或跨源备用地址不携带插件头，也不进入浏览器。
+    // 外部原图可携带清单中明确声明的站点根来源，不带页面参数、凭据或其它请求头。
+    // 跨源备用地址始终匿名，不能继承此来源。
     private async Task<byte[]> FetchConfiguredImageAsync(SourceManifest? source, string url,
-        IReadOnlyDictionary<string, string>? extraHeaders, CancellationToken ct, bool anonymous)
+        IReadOnlyDictionary<string, string>? extraHeaders, CancellationToken ct, bool anonymous, bool primaryPage = false,
+        bool refresh = false)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
             !uri.IsDefaultPort || uri.UserInfo.Length > 0)
@@ -107,6 +110,13 @@ public sealed class ImagePipeline
         {
             if (source != null) AddImageHeaders(headers, source.ImageHeaders, source);
             if (extraHeaders != null) AddImageHeaders(headers, extraHeaders, source);
+        }
+        else if (primaryPage && source != null && source.ImageHeaders.TryGetValue("Referer", out var referer) &&
+            Uri.TryCreate(referer, UriKind.Absolute, out var origin) && origin.Scheme == "https" &&
+            origin.IsDefaultPort && origin.UserInfo.Length == 0 && referer == origin.GetLeftPart(UriPartial.Authority) + "/" &&
+            PublicAddressValidator.HostInDomains(origin.IdnHost, source.Domains))
+        {
+            headers["referer"] = referer;
         }
         var decryptSpec = source?.ImageDecrypt;
         // 相同地址在不同 Referer 或 Accept 下可能返回不同图片。已有无请求头缓存仍保持原身份。
@@ -136,7 +146,7 @@ public sealed class ImagePipeline
             var decoded = ProcessImagePayload(bytes, decryptSpec);
             _browserHosts.TryAdd(key, true);
             return decoded;
-        }, ct).ConfigureAwait(false);
+        }, ct, refresh).ConfigureAwait(false);
     }
 
     // Windows 的临时浏览器只支持声明的同源读取。其余 CDN 继续走不携带站点凭据的原生通道。
@@ -244,27 +254,78 @@ public sealed class ImagePipeline
         if (IsSupportedImageMagic(raw))
             return raw;
 
-        if (decryptSpec is not null && string.Equals(decryptSpec.Type, "aes-cbc", StringComparison.OrdinalIgnoreCase))
+        if (decryptSpec is not null)
         {
-            var keyBytes = Encoding.UTF8.GetBytes(decryptSpec.Key);
-            var ivBytes = Encoding.UTF8.GetBytes(decryptSpec.Iv);
-            if (keyBytes.Length is not (16 or 24 or 32) || ivBytes.Length != 16)
-                throw new SourceError("CONFIG", "图片解密配置无效");
-
             byte[] plain;
-            try
+            if (string.Equals(decryptSpec.Type, "aes-cbc", StringComparison.OrdinalIgnoreCase))
             {
-                using var aes = Aes.Create();
-                aes.Key = keyBytes;
-                aes.IV = ivBytes;
-                aes.Mode = CipherMode.CBC;
-                aes.Padding = PaddingMode.PKCS7;
-                using var dec = aes.CreateDecryptor();
-                plain = dec.TransformFinalBlock(raw, 0, raw.Length);
+                var keyBytes = Encoding.UTF8.GetBytes(decryptSpec.Key);
+                var ivBytes = Encoding.UTF8.GetBytes(decryptSpec.Iv);
+                if (keyBytes.Length is not (16 or 24 or 32) || ivBytes.Length != 16)
+                    throw new SourceError("CONFIG", "图片解密配置无效");
+                try
+                {
+                    using var aes = Aes.Create();
+                    aes.Key = keyBytes;
+                    aes.IV = ivBytes;
+                    aes.Mode = CipherMode.CBC;
+                    aes.Padding = PaddingMode.PKCS7;
+                    using var dec = aes.CreateDecryptor();
+                    plain = dec.TransformFinalBlock(raw, 0, raw.Length);
+                }
+                catch (CryptographicException)
+                {
+                    throw new SourceError("PARSE", "图片解密失败");
+                }
             }
-            catch (CryptographicException)
+            else if (string.Equals(decryptSpec.Type, "xor", StringComparison.OrdinalIgnoreCase))
             {
-                throw new SourceError("PARSE", "图片解密失败");
+                var keyBytes = Encoding.UTF8.GetBytes(decryptSpec.Key);
+                if (keyBytes.Length is < 1 or > 256)
+                    throw new SourceError("CONFIG", "图片解密配置无效");
+                try
+                {
+                    var text = Encoding.UTF8.GetString(raw);
+                    var clean = string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
+                    if (clean.Length == 0)
+                        throw new FormatException();
+                    plain = Convert.FromBase64String(clean);
+                    for (var i = 0; i < plain.Length; i++)
+                        plain[i] ^= keyBytes[i % keyBytes.Length];
+                }
+                catch (FormatException)
+                {
+                    throw new SourceError("PARSE", "图片解密失败");
+                }
+            }
+            else if (string.Equals(decryptSpec.Type, "base-envelope", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = Encoding.UTF8.GetString(raw).Trim().Split(':');
+                if (parts.Length != 4 || parts[0] != "base" || parts[1].Length == 0 || parts[3].Length == 0)
+                    throw new SourceError("PARSE", "图片解密失败");
+                try
+                {
+                    var keyBytes = SHA256.HashData(Encoding.UTF8.GetBytes(parts[1]));
+                    var b64 = parts[3].Replace('-', '+').Replace('_', '/').TrimEnd('=');
+                    b64 = b64.PadRight(b64.Length + ((4 - b64.Length % 4) % 4), '=');
+                    var cipherBytes = Convert.FromBase64String(b64);
+                    if (cipherBytes.Length == 0 || cipherBytes.Length % 16 != 0)
+                        throw new CryptographicException();
+                    using var aes = Aes.Create();
+                    aes.Key = keyBytes;
+                    aes.Mode = CipherMode.ECB;
+                    aes.Padding = PaddingMode.PKCS7;
+                    using var dec = aes.CreateDecryptor();
+                    plain = dec.TransformFinalBlock(cipherBytes, 0, cipherBytes.Length);
+                }
+                catch (Exception ex) when (ex is FormatException or CryptographicException)
+                {
+                    throw new SourceError("PARSE", "图片解密失败");
+                }
+            }
+            else
+            {
+                throw new SourceError("CONFIG", "图片解密配置无效");
             }
 
             if (IsSupportedImageMagic(plain))

@@ -32,25 +32,22 @@ internal class ManualSiteReader {
         private set
 
     private fun originKey(url: String): String? = runCatching {
-        val uri = URI(url)
-        val scheme = uri.scheme?.lowercase() ?: return null
-        val host = uri.host?.lowercase() ?: return null
-        "$scheme://$host"
+        verificationHost(url)?.let { "https://$it" }
     }.getOrNull()
 
-    suspend fun read(context: Context, proxy: String, load: (SourceService, Request) -> BrowseResult): String {
-        return resolve(context, proxy, interactive = true) { deliver ->
-            sourceCall(context, proxy) { service, request -> deliver(load(service, request)) }
+    suspend fun read(context: Context, load: (SourceService, Request) -> BrowseResult): String {
+        return resolve(context, interactive = true) { deliver ->
+            sourceCall(context) { service, request -> deliver(load(service, request)) }
         }
     }
 
     suspend fun homePage(
-        context: Context, proxy: String, source: String, arguments: String, interactive: Boolean,
-    ): String = resolve(context, proxy, interactive) { deliver ->
+        context: Context, source: String, arguments: String, interactive: Boolean,
+    ): String = resolve(context, interactive) { deliver ->
         var page: HomeFeedPage? = null
         try {
             HomeFeedQueue.run({ page?.canRetry() == true }) {
-                sourceCall(context, proxy) { service, request ->
+                sourceCall(context) { service, request ->
                     val current = page ?: service.homeFeedPage(source, arguments, request).also { page = it }
                     deliver(current.read(request))
                 }
@@ -61,7 +58,7 @@ internal class ManualSiteReader {
     }
 
     private suspend fun resolve(
-        context: Context, proxy: String, interactive: Boolean,
+        context: Context, interactive: Boolean,
         load: suspend ((BrowseResult) -> Unit) -> Unit,
     ): String {
         val startedAt = android.os.SystemClock.elapsedRealtime()
@@ -72,7 +69,7 @@ internal class ManualSiteReader {
             result?.content?.let { return it }
             val page = checkNotNull(result?.confirmation)
             if (!interactive) throw SourceFailure.ConfirmationRequired()
-            val origin = originKey(page.url())
+            val origin = originKey(page.url())?.let { "${page.confirmationPartition()}:$it" }
             val decision = queue.withLock {
                 if (origin != null) {
                     val verifiedAt = verifiedAtByOrigin[origin]
@@ -98,7 +95,7 @@ internal class ManualSiteReader {
                 choice
             }
             if (decision != Decision.READ_AGAIN) throw ManualReadDismissed(decision == Decision.REVIEWED)
-            return sourceCall(context, proxy) { _, request -> page.readAgain(request) }
+            return sourceCall(context) { _, request -> page.readAgain(request) }
         } finally {
             result?.confirmation?.close()
         }
@@ -113,6 +110,24 @@ internal fun isCloudflareChallengeResource(raw: String): Boolean = runCatching {
         uri.host.equals("challenges.cloudflare.com", true) &&
         uri.rawUserInfo == null &&
         uri.port in listOf(-1, 443)
+}.getOrDefault(false)
+
+private val loginCaptchaDomains = listOf(
+    "challenges.cloudflare.com",
+    "google.com",
+    "recaptcha.net",
+    "hcaptcha.com",
+    "newassets.hcaptcha.com",
+    "gstatic.com",
+)
+
+internal fun isLoginCaptchaResource(raw: String): Boolean = runCatching {
+    val uri = URI(raw)
+    val host = uri.host?.lowercase(java.util.Locale.ROOT) ?: return@runCatching false
+    uri.scheme.equals("https", true) &&
+        uri.rawUserInfo == null &&
+        uri.port in listOf(-1, 443) &&
+        loginCaptchaDomains.any { host == it || host.endsWith(".$it") }
 }.getOrDefault(false)
 
 @Composable
@@ -161,11 +176,11 @@ internal fun SourceRetry(source: String, prefs: ReaderPreferences, problem: Sour
         TextButton(enabled = !visiting, onClick = { visiting = true }) { Text(prefs.tr("去确认")) }
         TextButton(enabled = !visiting, onClick = retry) { Text(prefs.tr("重试")) }
     }
-    LaunchedEffect(source, problem, visiting, prefs.proxy, original) {
+    LaunchedEffect(source, problem, visiting, original) {
         if (!visiting || original != null) return@LaunchedEffect
         var grant: PlaybackConfirmation? = null
         try {
-            sourceCall(context, prefs.proxy) { service, request ->
+            sourceCall(context) { service, request ->
                 grant = service.playbackConfirmation(source, request)
             }
             page = grant
@@ -185,9 +200,15 @@ internal fun SourceRetry(source: String, prefs: ReaderPreferences, problem: Sour
 }
 
 @Composable
-internal fun ManualSitePage(address: String, prefs: ReaderPreferences, action: String, cancel: () -> Unit,
-                            finish: () -> Unit, confirmation: ManualRead? = null,
-                            playback: PlaybackConfirmation? = null) {
+internal fun ManualSitePage(
+    address: String,
+    prefs: ReaderPreferences,
+    action: String,
+    cancel: () -> Unit,
+    finish: () -> Unit,
+    confirmation: ManualRead? = null,
+    playback: PlaybackConfirmation? = null,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val host = remember(address) { URI(address).host }
@@ -197,22 +218,29 @@ internal fun ManualSitePage(address: String, prefs: ReaderPreferences, action: S
     }
     var failure by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
+    var progress by remember { mutableIntStateOf(0) }
+    var retry by remember { mutableIntStateOf(0) }
     var profile by remember { mutableStateOf<String?>(null) }
     var web by remember { mutableStateOf<WebView?>(null) }
     var session by remember { mutableStateOf<SiteDocumentSession?>(null) }
     var committing by remember { mutableStateOf(false) }
-    fun allowed(raw: String): Boolean = try {
-        val uri = URI(raw)
-        uri.scheme.equals("https", true) && uri.host.equals(host, true) &&
-            uri.rawUserInfo == null && uri.port in listOf(-1, 443)
-    } catch (_: Exception) { false }
+    var generation by remember { mutableLongStateOf(0L) }
+    var pending by remember { mutableStateOf(false) }
 
-    LaunchedEffect(web, confirmation, playback, prefs.proxy) {
-        val view = web ?: return@LaunchedEffect
-        if (!withContext(Dispatchers.IO) { WebViewProxy.apply(prefs.proxy) }) {
-            failure = true
-            return@LaunchedEffect
+    fun allowed(raw: String): Boolean {
+        if (session?.allows(raw) == true) return true
+        return try {
+            val uri = URI(raw)
+            uri.scheme.equals("https", true) && uri.host.equals(host, true) &&
+                uri.rawUserInfo == null && uri.port in listOf(-1, 443)
+        } catch (_: Exception) {
+            false
         }
+    }
+
+    LaunchedEffect(web, confirmation, playback, retry) {
+        val view = web ?: return@LaunchedEffect
+        failure = false
         if (confirmation == null && playback == null) {
             view.loadUrl(address)
             return@LaunchedEffect
@@ -220,118 +248,262 @@ internal fun ManualSitePage(address: String, prefs: ReaderPreferences, action: S
         var window: SiteDocumentSession? = null
         try {
             if (confirmation != null) {
-                sourceCall(context, prefs.proxy) { _, request -> window = confirmation.session(request) }
+                sourceCall(context) { _, request -> window = confirmation.session(request) }
             }
             val grant = checkNotNull(playback?.session ?: window)
             grant.userAgent()?.let { view.settings.userAgentString = it }
             val cookies = WebViewCompat.getProfile(view).cookieManager
             val rows = withContext(Dispatchers.IO) { grant.forWebview() }
             for ((url, header) in rows) {
-                if (!allowed(url)) continue
+                if (!grant.allows(url) && !allowed(url)) continue
                 check(suspendCancellableCoroutine { done ->
                     cookies.setCookie(url, header) { if (done.isActive) done.resume(it) }
                 })
             }
-            if (!grant.active()) { failure = true; return@LaunchedEffect }
+            if (!grant.active()) {
+                failure = true
+                return@LaunchedEffect
+            }
             session = grant
             view.loadUrl(address, grant.requestHeaders())
             awaitCancellation()
-        } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { failure = true }
-        finally { session = null; window?.close() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failure = true
+        } finally {
+            session = null
+            window?.close()
+        }
     }
 
     fun confirm() {
-        if (confirmation == null && playback == null) { finish(); return }
+        if (confirmation == null && playback == null) {
+            finish()
+            return
+        }
         val view = web ?: return
         val grant = session ?: return
         val sameSite = view.url?.takeIf(::allowed) ?: return
         if (!loaded || failure || committing || confirmation?.canReadAgain() == false || !grant.active()) return
+        val document = generation
+        fun current() = web === view && session === grant && generation == document && loaded && !failure &&
+            view.url == sameSite && grant.active()
         committing = true
+        pending = false
         scope.launch {
             try {
-                val cookieInfo = view.siteSessionCookies(sameSite)
-                val userAgent = view.settings.userAgentString
-                if (loaded && view.url == sameSite) {
-                    withContext(Dispatchers.IO) { grant.finishVerification(sameSite, cookieInfo, userAgent) }
-                    finish()
+                val script = grant.verificationReadyScript()
+                val deadline = android.os.SystemClock.elapsedRealtime() + 4000
+                var stable = false
+                var cookieInfo: List<String>
+                while (true) {
+                    if (stable) delay(500)
+                    if (!current()) return@launch
+                    val ready = withTimeoutOrNull(3000) {
+                        suspendCancellableCoroutine<Boolean> { result ->
+                            view.evaluateJavascript(script) { if (result.isActive) result.resume(it == "true") }
+                        }
+                    }
+                    if (ready != true || !current()) {
+                        pending = current()
+                        return@launch
+                    }
+                    cookieInfo = view.siteSessionCookies(sameSite)
+                    val available = grant.verificationCookiesReady(sameSite, cookieInfo)
+                    if (!current()) return@launch
+                    if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                        pending = true
+                        return@launch
+                    }
+                    if (available && stable) break
+                    stable = available
+                    if (!stable) delay(200)
                 }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { failure = true }
-            finally { committing = false }
+                val userAgent = view.settings.userAgentString
+                if (current()) {
+                    withContext(Dispatchers.IO) { grant.finishVerification(sameSite, cookieInfo, userAgent) }
+                    if (current()) finish()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                pending = current()
+            } finally {
+                committing = false
+            }
         }
     }
 
-    Dialog(onDismissRequest = { if (!committing) cancel() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    fun navigateBack() {
+        if (committing) return
+        val view = web
+        if (view != null && view.canGoBack()) view.goBack() else cancel()
+    }
+
+    Dialog(onDismissRequest = ::navigateBack, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                Text(host, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleMedium)
-                if (!supported || failure) {
-                    Text(prefs.tr(if (supported) "站点加载失败，请重试" else "当前设备无法隔离此站点的浏览器会话"),
-                        Modifier.weight(1f).padding(16.dp))
-                } else AndroidView(factory = {
-                    WebView(it).apply {
-                        try {
-                            profile = PlayerProfiles.open(this, siteConfirmation = true)
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                            settings.setSupportMultipleWindows(true)
-                            WebViewCompat.getProfile(this).cookieManager.setAcceptThirdPartyCookies(this, false)
-                            setDownloadListener { _, _, _, _, _ -> }
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onPermissionRequest(request: PermissionRequest) = request.deny()
-                            }
-                            webViewClient = object : WebViewClient() {
-                                // 主文档错误可能先于首次 onPageStarted 到达。只在新的主文档请求发出时清除该地址的结果。
-                                private val failedDocuments = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-                                private fun document(url: String) = url.substringBefore('#')
-                                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                                    val url = request.url.toString()
-                                    return !(allowed(url) || (!request.isForMainFrame && isCloudflareChallengeResource(url)))
-                                }
-                                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                                    val url = request.url.toString()
-                                    if (request.isForMainFrame) failedDocuments.remove(document(url))
-                                    val allowResource = allowed(url) || (!request.isForMainFrame && isCloudflareChallengeResource(url))
-                                    return if (allowResource) null
-                                    else WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(byteArrayOf()))
-                                }
-                                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                                    loaded = false
-                                    if (!allowed(url)) { view.stopLoading(); failure = true }
-                                }
-                                override fun onPageFinished(view: WebView, url: String) {
-                                    val documentUrl = document(url)
-                                    loaded = allowed(url) && !failure && documentUrl == view.url?.let(::document) && documentUrl !in failedDocuments
-                                }
-                                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                                    if (request.isForMainFrame) failure = true
-                                }
-                                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                                    if (request.isForMainFrame) { failedDocuments.add(document(request.url.toString())); loaded = false }
-                                }
-                                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                                    failure = true
-                                    return true
-                                }
-                            }
-                            web = this
-                        } catch (_: RuntimeException) { failure = true }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .padding(horizontal = ParkGap.xs),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
+                    ParkBackButton(prefs, onClick = ::navigateBack)
+                    Column(Modifier.weight(1f).padding(horizontal = ParkGap.xs)) {
+                        Text(
+                            prefs.tr("去确认"),
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            host,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
                     }
-                }, onRelease = { view ->
-                    if (web === view) web = null
-                    view.webViewClient = WebViewClient()
-                    view.webChromeClient = null
-                    view.stopLoading()
-                    view.destroy()
-                    profile?.let { PlayerProfiles.release(it, context.applicationContext) }
-                }, modifier = Modifier.fillMaxWidth().weight(1f))
-                Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(enabled = !committing, onClick = cancel) { Text(prefs.tr("取消")) }
-                    Button(enabled = loaded && !failure && !committing, onClick = ::confirm) { Text(prefs.tr(action)) }
+                    IconButton(
+                        enabled = !committing && supported,
+                        onClick = { if (failure) { failure = false; retry++ } else web?.reload() },
+                    ) {
+                        Icon(androidx.compose.ui.res.painterResource(R.drawable.refresh_action), prefs.tr("刷新"))
+                    }
+                    Button(
+                        enabled = loaded && !failure && !committing,
+                        onClick = ::confirm,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        if (committing) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(prefs.tr(action))
+                    }
+                }
+
+                if (progress in 1..99 && !failure) {
+                    LinearProgressIndicator(
+                        progress = { progress / 100f },
+                        modifier = Modifier.fillMaxWidth().height(3.dp),
+                    )
+                } else {
+                    Spacer(Modifier.height(3.dp))
+                }
+
+                // Verification guidance / pending banner
+                Surface(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f), modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = prefs.tr(if (pending) "站点验证暂未完成" else "请在站点页面中完成确认后继续"),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = ParkGap.page, vertical = 10.dp),
+                    )
+                }
+
+                if (!supported || failure) {
+                    Box(Modifier.weight(1f).fillMaxWidth().padding(ParkGap.page), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                        if (!supported) {
+                            Text(prefs.tr("当前设备无法隔离此站点的浏览器会话"))
+                        } else {
+                            Failure("站点加载失败，请重试", prefs::tr) {
+                                failure = false
+                                retry++
+                            }
+                        }
+                    }
+                } else key(retry) {
+                    AndroidView(
+                        factory = {
+                            WebView(it).apply {
+                                try {
+                                    profile = PlayerProfiles.open(this, siteConfirmation = true)
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.allowFileAccess = false
+                                    settings.allowContentAccess = false
+                                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                    settings.setSupportMultipleWindows(true)
+                                    WebViewCompat.getProfile(this).cookieManager.setAcceptThirdPartyCookies(this, false)
+                                    setDownloadListener { _, _, _, _, _ -> }
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onPermissionRequest(request: PermissionRequest) = request.deny()
+                                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                            progress = newProgress.coerceIn(0, 100)
+                                        }
+                                    }
+                                    webViewClient = object : WebViewClient() {
+                                        // 主文档错误可能先于首次 onPageStarted 到达。只在新的主文档请求发出时清除该地址的结果。
+                                        private val failedDocuments = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                                        private fun document(url: String) = url.substringBefore('#')
+                                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                            val url = request.url.toString()
+                                            if (!request.isForMainFrame && url == "about:blank") return false
+                                            return !(allowed(url) || (!request.isForMainFrame && isLoginCaptchaResource(url)))
+                                        }
+                                        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                                            val url = request.url.toString()
+                                            if (request.isForMainFrame) {
+                                                failedDocuments.remove(document(url))
+                                                return if (allowed(url)) null
+                                                else WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(byteArrayOf()))
+                                            }
+                                            if (url == "about:blank" || allowed(url) || isLoginCaptchaResource(url)) return null
+                                            val dest = request.requestHeaders.entries.firstOrNull { it.key.equals("Sec-Fetch-Dest", true) }?.value
+                                            val isSubframe = dest in setOf("iframe", "frame", "embed", "object")
+                                            if (!isSubframe && (url.startsWith("https://", true) || url.startsWith("data:", true) || url.startsWith("blob:", true))) {
+                                                return null
+                                            }
+                                            return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(byteArrayOf()))
+                                        }
+                                        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                                            generation++
+                                            pending = false
+                                            loaded = false
+                                            progress = 0
+                                            if (!allowed(url)) {
+                                                view.stopLoading()
+                                                failure = true
+                                            }
+                                        }
+                                        override fun onPageFinished(view: WebView, url: String) {
+                                            val documentUrl = document(url)
+                                            progress = 100
+                                            loaded = allowed(url) && !failure && documentUrl == view.url?.let(::document) && documentUrl !in failedDocuments
+                                        }
+                                        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                                            if (request.isForMainFrame) failure = true
+                                        }
+                                        override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                                            if (request.isForMainFrame) {
+                                                failedDocuments.add(document(request.url.toString()))
+                                                loaded = false
+                                            }
+                                        }
+                                        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                                            failure = true
+                                            return true
+                                        }
+                                    }
+                                    web = this
+                                } catch (_: RuntimeException) {
+                                    failure = true
+                                }
+                            }
+                        },
+                        onRelease = { view ->
+                            if (web === view) web = null
+                            view.webViewClient = WebViewClient()
+                            view.webChromeClient = null
+                            view.stopLoading()
+                            view.destroy()
+                            profile?.let { PlayerProfiles.release(it, context.applicationContext) }
+                        },
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                    )
                 }
             }
         }

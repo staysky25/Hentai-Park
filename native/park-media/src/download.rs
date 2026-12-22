@@ -299,7 +299,8 @@ async fn direct_attempt(
     let previous = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let mut headers = line.headers.clone();
     let mut offset = 0;
-    if let Some(tag) = validator.filter(|_| previous > 0 && Some(previous) < old["length"].as_u64())
+    if let Some(tag) =
+        validator.filter(|_| !game && previous > 0 && Some(previous) < old["length"].as_u64())
     {
         headers.insert(
             header::RANGE,
@@ -371,6 +372,12 @@ async fn direct_attempt(
         })
         .unwrap_or("")
         .to_owned();
+    // 服务端拒绝旧断点时只作废续传标记。收到有效的新响应前保留原文件，
+    // 从头重读与断流共用重试次数，不能把不同版本拼接在一起。
+    let stale_resume = || -> std::result::Result<_, DirectFailure> {
+        atomic(dir, &journal, b"{}")?;
+        Err(DirectFailure::Transfer(park_net::Error::Network))
+    };
     let length = match response.status.as_u16() {
         200 => {
             offset = 0;
@@ -385,17 +392,17 @@ async fn direct_attempt(
                 .get(header::CONTENT_RANGE)
                 .and_then(|s| content_range(s.to_str().ok()?))
                 .ok_or(Error::Unavailable)?;
-            if offset != from
-                || end != length
-                || end <= from
-                || offset > 0
-                    && (Some(current.as_str()) != validator
-                        || old["length"].as_u64() != Some(length))
-            {
+            if offset != from || end != length || end <= from {
                 return Err(Error::Unavailable.into());
+            }
+            if offset > 0
+                && (Some(current.as_str()) != validator || old["length"].as_u64() != Some(length))
+            {
+                return stale_resume();
             }
             Some(length)
         }
+        416 if offset > 0 => return stale_resume(),
         _ => return Err(Error::Unavailable.into()),
     };
     let mut output = io(fs::OpenOptions::new()
@@ -485,6 +492,9 @@ fn signature(url: &url::Url, segments: &[&hls::Segment], selection: Option<&Valu
     }
     hash(&Value::Array(values).to_string())
 }
+/// 已传输字节和当前资源的进度。分片流按分片数计量，直链按字节计量。
+pub type MediaProgress<'a> = &'a (dyn Fn(u64, u64, u64) -> Result<()> + Sync);
+
 async fn track(
     client: &HlsClient,
     url: &url::Url,
@@ -493,6 +503,7 @@ async fn track(
     keep: bool,
     selection: Option<&Value>,
     cancel: &CancellationToken,
+    progress: Option<MediaProgress<'_>>,
 ) -> Result<PathBuf> {
     let list = client.media(url, false, cancel).await?;
     if !list.ended || list.segments.is_empty() {
@@ -534,6 +545,10 @@ async fn track(
     let mut elapsed = 0.;
     let mut epoch = 0.;
     let mut initialization = None;
+    let mut sidx_track: Option<hls::sidx::TrackInfo> = None;
+    let mut sidx_entries: Vec<hls::sidx::FragmentEntry> = Vec::new();
+    let mut sidx_ok = true;
+    let mut transferred = 0u64;
     for (i, seg) in segments.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -569,6 +584,10 @@ async fn track(
                 bytes
             }
         };
+        transferred += bytes.len() as u64;
+        if let Some(report) = progress {
+            report(transferred, i as u64 + 1, segments.len() as u64)?;
+        }
         if seg.discontinuity {
             local.push_str("#EXT-X-DISCONTINUITY\n");
         }
@@ -591,14 +610,28 @@ async fn track(
                     .as_ref()
                     .is_some_and(|init| init != &window.initialization)
                 {
-                    return Err(Error::Unavailable);
+                    // Incompatible init parameters across #EXT-X-DISCONTINUITY cannot share one
+                    // fMP4 moov box; fall back to saving the decrypted local HLS playlist and TS pieces.
+                    movie = None;
+                    sidx_ok = false;
+                } else {
+                    if initialization.is_none() {
+                        sidx_track = hls::sidx::TrackInfo::from_init(&window.initialization);
+                        initialization = Some(window.initialization);
+                    }
+                    if sidx_ok {
+                        if let Some(entry) = sidx_track
+                            .and_then(|track| hls::sidx::fragment_entry(&window.media, &track))
+                        {
+                            sidx_entries.push(entry);
+                        } else {
+                            sidx_ok = false;
+                        }
+                    }
+                    io(out.write_all(&window.media))?;
                 }
-                if initialization.is_none() {
-                    io(out.write_all(&window.initialization))?;
-                    initialization = Some(window.initialization);
-                }
-                io(out.write_all(&window.media))?;
             } else {
+                sidx_ok = false;
                 io(out.write_all(&bytes))?;
             }
         }
@@ -609,15 +642,47 @@ async fn track(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let partial = format!("{name}.part");
-    if let Some(out) = movie {
+    let partial = if let Some(mut body) = movie {
+        use std::io::{Seek, SeekFrom};
+        let partial = format!("{name}.part");
+        let mut out = io(tempfile::NamedTempFile::new_in(dir))?;
+        if let Some(init) = initialization.as_ref() {
+            io(out.write_all(init))?;
+            if sidx_ok {
+                if let Some(track) = sidx_track {
+                    if let Ok(sidx) = hls::sidx::build_sidx(&track, &sidx_entries) {
+                        io(out.write_all(&sidx))?;
+                    }
+                }
+            }
+        }
+        io(body.as_file_mut().seek(SeekFrom::Start(0)))?;
+        io(std::io::copy(body.as_file_mut(), out.as_file_mut()))?;
         io(out.as_file().sync_all())?;
         out.persist(file(dir, &partial)?)
             .map_err(|_| Error::Storage)?;
+        partial
     } else {
+        let partial = if keep {
+            format!("{name}.part")
+        } else {
+            let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+            let playlist_name = format!("{stem}.m3u8");
+            let new_base = format!("{playlist_name}.part.hls");
+            if new_base != base {
+                let target_dir = file(dir, &new_base)?;
+                if target_dir.exists() {
+                    io(fs::remove_dir_all(&target_dir))?;
+                }
+                io(fs::rename(&pieces, &target_dir))?;
+                local = local.replace(&format!("{base}/"), &format!("{new_base}/"));
+            }
+            format!("{playlist_name}.part")
+        };
         local.push_str("#EXT-X-ENDLIST\n");
         atomic(dir, &partial, local.as_bytes())?;
-    }
+        partial
+    };
     file(dir, &partial)
 }
 pub async fn save(
@@ -631,7 +696,7 @@ pub async fn save(
     cancel: &CancellationToken,
 ) -> Result<PathBuf> {
     save_with_browser(
-        transport, session, line, dir, name, playlist, selection, "", None, cancel,
+        transport, session, line, dir, name, playlist, selection, "", None, cancel, None,
     )
     .await
 }
@@ -647,10 +712,23 @@ pub async fn save_with_browser(
     source: &str,
     browser: Option<Arc<dyn crate::BrowserFetcher>>,
     cancel: &CancellationToken,
+    progress: Option<MediaProgress<'_>>,
 ) -> Result<PathBuf> {
     if !line.hls {
+        let report = |bytes, total: Option<u64>| match progress {
+            Some(cb) => cb(bytes, bytes, total.unwrap_or(0)),
+            None => Ok(()),
+        };
         return direct_file(
-            &transport, &session, &line, dir, name, cancel, false, selection, None,
+            &transport,
+            &session,
+            &line,
+            dir,
+            name,
+            cancel,
+            false,
+            selection,
+            Some(&report),
         )
         .await;
     }
@@ -659,8 +737,31 @@ pub async fn save_with_browser(
     if let Some(audio) = client.audio_url() {
         let folder = format!("{name}.part.tracks");
         let tracks = subdirectory(dir, &folder)?;
-        for (name, url) in [("video.m3u8", client.video_url()), ("audio.m3u8", audio)] {
-            let part = track(&client, url, &tracks, name, true, selection, cancel).await?;
+        let mut offset = 0;
+        for (index, (name, url)) in [("video.m3u8", client.video_url()), ("audio.m3u8", audio)]
+            .into_iter()
+            .enumerate()
+        {
+            let bytes = std::sync::atomic::AtomicU64::new(0);
+            let report = |size, done, total| {
+                bytes.store(size, std::sync::atomic::Ordering::Relaxed);
+                if let Some(cb) = progress {
+                    cb(offset + size, index as u64 * total + done, 2 * total)?;
+                }
+                Ok(())
+            };
+            let part = track(
+                &client,
+                url,
+                &tracks,
+                name,
+                true,
+                selection,
+                cancel,
+                Some(&report),
+            )
+            .await?;
+            offset += bytes.into_inner();
             io(fs::rename(part, file(&tracks, name)?))?;
         }
         let master=format!("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"{folder}/audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO=\"audio\"\n{folder}/video.m3u8\n");
@@ -676,6 +777,7 @@ pub async fn save_with_browser(
         playlist,
         selection,
         cancel,
+        progress,
     )
     .await
 }

@@ -14,6 +14,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
@@ -21,11 +23,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -68,8 +73,18 @@ internal object AndroidSources {
     @Volatile internal var observer: ((String, Event) -> Unit)? = null
     private var service: SourceService? = null
     private var browser: AndroidSourceBrowser? = null
-    private var activeProxy: String? = null
     private var activity: java.lang.ref.WeakReference<android.app.Activity>? = null
+
+    fun dnsSettings(context: Context) =
+        context.applicationContext.getSharedPreferences("site_network", Context.MODE_PRIVATE)
+
+    fun siteDnsFallback(context: Context) = dnsSettings(context).getBoolean("fallback", true)
+
+    @Synchronized
+    fun updateSiteDns(context: Context, enabled: Boolean) {
+        check(dnsSettings(context).edit().putBoolean("fallback", enabled).commit())
+        service?.setSiteDnsFallback(enabled)
+    }
 
     @Synchronized fun attach(activity: android.app.Activity) {
         this.activity = java.lang.ref.WeakReference(activity)
@@ -83,9 +98,8 @@ internal object AndroidSources {
     }
 
     @Synchronized
-    fun get(context: Context, proxy: String): SourceService {
-        check(WebViewProxy.apply(proxy))
-        if (activeProxy == proxy) service?.let { return it }
+    fun get(context: Context): SourceService {
+        service?.let { return it }
         val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
         trust.init(null as KeyStore?)
         val certs = trust.trustManagers.filterIsInstance<X509TrustManager>()
@@ -93,9 +107,12 @@ internal object AndroidSources {
         val script = context.assets.open("park_polyfills.js").bufferedReader().use { it.readText() }
         val nextBrowser = AndroidSourceBrowser(context.applicationContext)
         val replacement = SourceService.newWithBrowser(
-            context.filesDir.path, context.cacheDir.path, script, proxy, certs, nextBrowser
+            context.filesDir.path, context.cacheDir.path, script, AndroidSystemProxy, certs, nextBrowser
         )
+        replacement.setAppVersion(context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty())
         try {
+            replacement.setSiteDnsFallback(siteDnsFallback(context))
+            TranslationService.sync(context, replacement)
             val index = context.assets.open("sources/index.json").bufferedReader().use { it.readText() }
             Request().use { request ->
                 replacement.loadBundledPlugins(index, object : BundledScripts {
@@ -105,12 +122,9 @@ internal object AndroidSources {
                 }, request)
             }
         } catch (error: Exception) { replacement.close(); throw error }
-        service?.close()
-        browser?.close()
         service = replacement
         browser = nextBrowser
         activity?.get()?.let { nextBrowser.attach(it) }
-        activeProxy = proxy
         return replacement
     }
 
@@ -139,6 +153,16 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
     @Volatile private var closed = false
     private var activity: java.lang.ref.WeakReference<android.app.Activity>? = null
     private val reapRunnable = Runnable { reapIdle() }
+    // Requests that need a new WebView wait here instead of posting a retry
+    // callback every 50 ms while all profiles are busy.
+    private data class Admission(
+        val source: String,
+        val input: JSONObject,
+        val result: CompletableFuture<String>,
+        val deadline: java.util.concurrent.atomic.AtomicLong,
+    )
+    private val admission = ArrayDeque<Admission>()
+    private var drainingAdmission = false
 
     fun attach(owner: android.app.Activity) = handler.post {
         if (backgroundSince != 0L) {
@@ -167,6 +191,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
     private fun observeEntryChallenge(entry: Entry, url: String) {
         val generation = entry.generation
         if (entry.inFlight <= 0) return
+        if (entry.challengeGeneration == generation) return
+        entry.challengeGeneration = generation
         observeChallengeInput(entry.view, url) {
             !closed && entries[entry.key] === entry && entry.generation == generation && entry.inFlight > 0
         }
@@ -201,6 +227,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         val documentStatuses: ConcurrentHashMap<String, Int> = ConcurrentHashMap(),
         var documentConsumed: Boolean = false,
         var documentDomains: org.json.JSONArray? = null,
+        var challengeGeneration: Long = -1,
         var inFlight: Int = 0,
         var lastUsedAt: Long = SystemClock.elapsedRealtime(),
         val waiting: MutableList<PageTask> = mutableListOf(),
@@ -209,8 +236,12 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
 
     fun clearSource(source: String) {
         handler.post {
+            val queued = admission.filter { it.source == source }
+            admission.removeAll { it.source == source }
+            queued.forEach { it.result.complete("{\"error\":\"CANCELLED\"}") }
             val victims = entries.entries.filter { it.value.source == source }.map { it.key }
             victims.forEach { key -> entries.remove(key)?.let(::destroyEntry) }
+            drainAdmission()
         }
     }
 
@@ -263,7 +294,9 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 result.thenAccept { attempt.complete(it) }
                 attempt.thenAccept { raw ->
                     val interrupted = mayRecover && !retry && (epoch != foregroundEpoch || backgroundSince != 0L)
-                    val code = if (interrupted) runCatching { JSONObject(raw).optString("error") }.getOrNull() else null
+                    val code = if (interrupted) runCatching {
+                        JSONObject(raw).takeUnless { it.optBoolean("recoveryAttempted") }?.optString("error")
+                    }.getOrNull() else null
                     if (!result.isDone && code in setOf("NETWORK", "CONNECTION", "RECEIVE_TIMEOUT", "TIMEOUT")) {
                         handler.post { submit(true) }
                     } else result.complete(raw)
@@ -325,7 +358,9 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             val old = entries[baseKey]
             if (input.optBoolean("resetContext") && old != null) {
                 if (old.inFlight > 0 || old.seeding) {
-                    handler.postDelayed({ execute(source, input, result, deadline) }, 50)
+                    if (admission.none { it.result === result }) {
+                        admission.addLast(Admission(source, input, result, deadline))
+                    }
                     return
                 }
                 entries.remove(baseKey)
@@ -339,7 +374,9 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 }
                 evictExcess()
                 if (entries.size >= maxEntries) {
-                    handler.postDelayed({ execute(source, input, result, deadline) }, 50)
+                    if (admission.none { it.result === result }) {
+                        admission.addLast(Admission(source, input, result, deadline))
+                    }
                     return
                 }
                 create(entryKey, source, mediaSession).also { entries[entryKey] = it }
@@ -347,19 +384,27 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             entry.inFlight++
             entry.requests.add(result)
             entry.lastUsedAt = SystemClock.elapsedRealtime()
-            result.whenComplete { _, _ -> handler.post {
+            result.whenComplete { response, _ -> handler.post {
                 entry.requests.remove(result)
                 val wasFirst = entry.reads.keys.firstOrNull() === result
                 entry.reads.remove(result)
                 entry.waiting.removeAll { it.result === result }
                 finishEntry(entry)
-                if (!wasFirst || entries[entryKey] !== entry) return@post
-                if (entry.loading) {
+                if (!wasFirst || entries[entryKey] !== entry) {
+                    drainAdmission()
+                    return@post
+                }
+                if (response == null || response.contains("\"error\":")) entry.lastSeedSignature = null
+                if (entry.loading || entry.refreshing) {
                     entry.loading = false
+                    entry.refreshing = false
                     entry.ready = false
                     entry.view.stopLoading()
                 }
                 startNext(entry)
+                // finishEntry runs before the loading flag is cleared. Retry
+                // admission once the WebView is actually idle.
+                drainAdmission()
             } }
             val hasAutoConfirmation = input.optJSONObject("confirmation")?.optJSONObject("auto") != null
             entry.reads[result] = {
@@ -422,6 +467,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                     Uri.parse(loadingUrl).host.equals(originUri.host, true)
                 } == true
                 when {
+                    sameOrigin && mediaSession == null && input.optBoolean("document") && canReadDocument(input) ->
+                        navigateForTask(entry, input.getString("url"), task)
                     sameOrigin -> task.run()
                     loadingSameOrigin -> entry.waiting += task
                     else -> navigateForTask(entry, when {
@@ -456,9 +503,12 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         fun seeded(success: Boolean) {
             if (closed || entries[entry.key] !== entry) return
             entry.seeding = false
-            entry.lastSeedSignature = if (success) signature else null
+            entry.lastSeedSignature = if (success && !result.isDone) signature else null
             when {
-                entry.reads.keys.firstOrNull() !== result -> startNext(entry)
+                entry.reads.keys.firstOrNull() !== result -> {
+                    startNext(entry)
+                    drainAdmission()
+                }
                 result.isDone -> return
                 !success -> result.complete("{\"error\":\"NETWORK\"}")
                 else -> onDone()
@@ -479,7 +529,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 val url = row.optString("url")
                 val header = row.optString("header")
                 val uri = runCatching { Uri.parse(url) }.getOrNull() ?: continue
-                if (uri.scheme.equals("https", true) && allowedHost(uri.host.orEmpty(), domains) && header.isNotEmpty()) {
+                if (verificationHost(url) != null && allowedHost(uri.host.orEmpty(), domains) && header.isNotEmpty()) {
                     add(url to header)
                 }
             }
@@ -521,7 +571,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         entry.loading = true
         entry.waiting += task
         if (switching) entry.view.stopLoading()
-        if (blankDocument) entry.view.loadDataWithBaseURL(targetUrl, "<html><body></body></html>", "text/html", "UTF-8", null)
+        if (blankDocument) entry.view.loadDataWithBaseURL(targetUrl, "<html><body></body></html>", "text/html", "UTF-8", targetUrl)
         else entry.view.loadUrl(targetUrl)
     }
 
@@ -539,16 +589,30 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         entry.inFlight = (entry.inFlight - 1).coerceAtLeast(0)
         entry.lastUsedAt = SystemClock.elapsedRealtime()
         scheduleReap()
+        drainAdmission()
+    }
+
+    private fun drainAdmission() {
+        if (closed || drainingAdmission) return
+        drainingAdmission = true
+        try {
+            // A reset can requeue itself while its own profile is busy, even
+            // with free slots. Give each waiter one turn per completion.
+            repeat(admission.size) {
+                val next = admission.removeFirst()
+                if (!next.result.isDone) execute(next.source, next.input, next.result, next.deadline)
+            }
+        } finally {
+            drainingAdmission = false
+        }
     }
 
     private fun evictExcess() {
-        val it = entries.entries.iterator()
-        while (entries.size >= maxEntries && it.hasNext()) {
-            val candidate = it.next().value
-            if (candidate.inFlight == 0 && !candidate.loading) {
-                it.remove()
-                destroyEntry(candidate)
-            }
+        if (entries.size < maxEntries) return
+        val candidate = entries.values.firstOrNull { it.inFlight == 0 && !it.loading }
+        if (candidate != null) {
+            entries.remove(candidate.key)
+            destroyEntry(candidate)
         }
     }
 
@@ -562,6 +626,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 destroyEntry(candidate)
             }
         }
+        drainAdmission()
         scheduleReap()
     }
 
@@ -633,13 +698,14 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 if (request.isForMainFrame) {
                     val key = documentKey(request.url.toString())
                     entry.documentStatuses[key] = response.statusCode
-                    if (entry.navigationUrl?.let(::documentKey) == key || entry.loading) {
+                    if (entry.navigationUrl?.let(::documentKey) == key) {
                         entry.documentStatus = response.statusCode
                     }
                 }
             }
             override fun onPageFinished(view: WebView, url: String) {
                 if (url != view.url || entries[entry.key] !== entry) return
+                refreshChallengeInput(view)
                 entry.documentStatuses[documentKey(url)]?.let { entry.documentStatus = it }
                 if (entry.refreshing && !entry.loading) {
                     if (view.url != url) return
@@ -655,7 +721,9 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 }
                 if (!entry.loading) return
                 val domains = entry.waiting.firstOrNull()?.domains ?: entry.documentDomains
-                if (allowedHost(Uri.parse(url).host.orEmpty(), domains)) {
+                val current = Uri.parse(url)
+                if (current.scheme == "https" && current.port in listOf(-1, 443) &&
+                    current.userInfo == null && allowedHost(current.host.orEmpty(), domains)) {
                     observeEntryChallenge(entry, url)
                     entry.loading = false
                     entry.ready = true
@@ -691,7 +759,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 if (!request.isForMainFrame && isCloudflareChallengeResource(url)) return false
                 val host = request.url.host.orEmpty()
                 val domains = entry.waiting.firstOrNull()?.domains ?: entry.documentDomains
-                return request.url.scheme != "https" || request.url.port.let { it != -1 && it != 443 } ||
+                return request.url.scheme != "https" || request.url.userInfo != null || request.url.port.let { it != -1 && it != 443 } ||
                     !allowedHost(host, domains)
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -864,15 +932,21 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
 
     private fun readDocumentOrFetch(
         entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>,
-        until: Long, requestDeadline: Long, stableGeneration: Long = -1L, turnstileSince: Long = 0L,
+        until: Long, requestDeadline: Long, stableGeneration: Long = -1L, challengeSince: Long = 0L,
     ) {
         if (closed || result.isDone || entries[entry.key] !== entry) return
-        fun pending(stable: Long = -1L, turnstileAt: Long = turnstileSince) {
+        fun pending(stable: Long = -1L, challengeAt: Long = challengeSince) {
+            if (challengeAt > 0 && stable < 0 && visibleTime() >= until) {
+                entry.ready = false
+                entry.documentConsumed = true
+                requireConfirmation(input, result, entry.documentStatus)
+                return
+            }
             if (visibleTime() >= until) {
                 result.complete(JSONObject().put("error", "RECEIVE_TIMEOUT").toString())
                 return
             }
-            handler.postDelayed({ readDocumentOrFetch(entry, input, domains, result, until, requestDeadline, stable, turnstileAt) },
+            handler.postDelayed({ readDocumentOrFetch(entry, input, domains, result, until, requestDeadline, stable, challengeAt) },
                 if (stable < 0) 250L else 500L)
         }
         if (entry.refreshing || backgroundSince != 0L) { pending(); return }
@@ -901,7 +975,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 const hasReady = !!(ready && document.querySelector(ready));
                 if (!hasReady && embeddedTurnstile(document, html, '')) return 'TURNSTILE';
                 if (gate && activeGate(document, gate, ready)) return 'GATE';
-                if ($status >= 200 && $status < 300 && ready && !hasReady) return 'LOADING';
+                // A selector for the gate's landing page need not exist on a login, detail or empty results page.
+                if ($status >= 200 && $status < 300 && ready && !hasReady && !document.body?.innerText?.trim()) return 'LOADING';
             } catch { return 'CONFIG'; }
             const bytes = new TextEncoder().encode(html);
             if (bytes.length > 16777216) return 'LIMIT';
@@ -923,12 +998,14 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 return@evaluateJavascript
             }
             if (payload == "CONFIRM" || payload == "TURNSTILE") {
-                AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CHALLENGE)
-                // Only observe the document already loading. Never submit or replay an action here.
+                // 文档自行刷新时沿用本次读取的截止时间，不单独缩短或重置。
                 val now = visibleTime()
-                val firstSeen = if (payload == "TURNSTILE" && turnstileSince == 0L) now else turnstileSince
-                val waitLimit = if (payload == "TURNSTILE") minOf(until, firstSeen + 10_000L) else until
-                if (now < waitLimit) { pending(turnstileAt = firstSeen); return@evaluateJavascript }
+                if (challengeSince == 0L) AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CHALLENGE)
+                val firstSeen = challengeSince.takeIf { it > 0L } ?: now
+                if (now < until) {
+                    pending(challengeAt = firstSeen)
+                    return@evaluateJavascript
+                }
                 entry.ready = false
                 entry.documentConsumed = true
                 requireConfirmation(input, result, status)
@@ -936,16 +1013,15 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             }
             if (payload == "GATE") {
                 val allowConfirmation = input.optBoolean("allowConfirmation", true)
-                val autoConf = conf?.takeIf { it.optJSONObject("auto") != null }
                 val remaining = requestDeadline - visibleTime() - 2_000L
-                if (allowConfirmation && autoConf != null && remaining >= 4_000L) {
+                if (allowConfirmation && conf != null && remaining >= 4_000L) {
                     AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CONFIRM)
-                    val isMultiStage = autoConf.optJSONObject("auto")?.optJSONObject("questionnaire") != null
+                    val isMultiStage = conf.optJSONObject("auto")?.optJSONObject("questionnaire") != null
                     val budget = remaining.coerceAtMost(if (isMultiStage) 24_000L else 18_000L)
                     runDeclarativeConfirmation(
                         entry.view,
                         currentUrl,
-                        autoConf,
+                        conf,
                         handler,
                         { closed || result.isDone || entries[entry.key] !== entry },
                         timeoutMs = budget,
@@ -1029,20 +1105,21 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         val maxBytes = input.optInt("maxBytes", 16 * 1024 * 1024).coerceIn(1, 32 * 1024 * 1024)
         val timeoutMs = input.optLong("timeoutMs", 30_000L).coerceIn(1_000L, 45_000L)
         val confirmation = if (input.optString("method", "GET") == "GET") {
-            input.optJSONObject("confirmation")?.takeIf { it.optJSONObject("auto") != null }
+            input.optJSONObject("confirmation")
         } else null
 
         pending[token] = result
-        if (entry.mediaSession == null && (initialRecovery ||
+        val recovered = initialRecovery ||
             (!allowChallenge && input.optBoolean("allowChallenge", true)) ||
-            (!allowConfirmation && input.optBoolean("allowConfirmation", true)))) {
+            (!allowConfirmation && input.optBoolean("allowConfirmation", true))
+        if (entry.mediaSession == null && recovered) {
             AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.RETRY)
         }
         val requestGeneration = entry.generation
         pendingTasks[token] = handleResponse@{ payload ->
             if (!closed && !result.isDone) {
                 if (entry.generation != requestGeneration || entries[entry.key] !== entry) {
-                    result.complete("{\"error\":\"CONNECTION\"}")
+                    result.complete(JSONObject().put("error", "CONNECTION").put("recoveryAttempted", recovered).toString())
                     return@handleResponse
                 }
                 val obj = runCatching { JSONObject(payload) }.getOrNull()
@@ -1050,10 +1127,11 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                     AndroidSources.observer?.invoke(entry.source, AndroidSources.Event.CHALLENGE)
                     val target = input.optString("url")
                     val targetUri = runCatching { Uri.parse(target) }.getOrNull()
-                    val readySel = input.optJSONObject("confirmation")?.optString("readySelector").orEmpty()
+                    val readyCheck = uniffi.park_ffi.documentReadyScript()
+                    val host = verificationHost(target)
                     val isEmbedded = obj.optBoolean("_embeddedTurnstile")
                     val remaining = requestDeadline - visibleTime() - 2_500L
-                    if (targetUri != null && targetUri.scheme.equals("https", true) && allowedHost(targetUri.host.orEmpty(), domains)) {
+                    if (targetUri != null && host != null && allowedHost(targetUri.host.orEmpty(), domains)) {
                         if (remaining < 3_000L) {
                             entry.ready = false
                             entry.documentConsumed = true
@@ -1063,44 +1141,47 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                         val task = PageTask(domains, result, {
                             val cap = if (isEmbedded) 10_000L else 22_000L
                             val challengeDeadline = minOf(visibleTime() + cap, requestDeadline - 2_500L)
-                            var awaitingChallenge = true
                             var stableSince = 0L
                             var stableGeneration = -1L
+                            var stableUrl: String? = null
                             fun poll() {
                                 if (closed || result.isDone) return
                                 if (visibleTime() >= challengeDeadline) {
-                                    if (awaitingChallenge) {
-                                        entry.ready = false
-                                        entry.documentConsumed = true
-                                        requireConfirmation(input, result, entry.documentStatus)
-                                    } else {
-                                        fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false, requestDeadline = requestDeadline)
-                                    }
+                                    entry.ready = false
+                                    entry.documentConsumed = true
+                                    requireConfirmation(input, result, entry.documentStatus)
                                     return
                                 }
                                 val generation = entry.generation
+                                val address = entry.view.url
+                                if (backgroundSince != 0L || !entry.ready || entry.refreshing || address == null) {
+                                    stableSince = 0L
+                                    handler.postDelayed(::poll, 250)
+                                    return
+                                }
+                                if (verificationHost(address) != host) {
+                                    result.complete("{\"error\":\"BLOCKED\"}")
+                                    return
+                                }
                                 entry.view.evaluateJavascript("""(() => {
                                   $firewallCheck
                                   const html = document.documentElement?.outerHTML || '';
                                   if (firewallBlocked(${entry.documentStatus}, html)) return 403;
-                                  const ready = ${JSONObject.quote(readySel)};
-                                  const challenge = /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html) ||
-                                    verificationTitle(document.title, html) || embeddedTurnstile(document, html, ready);
-                                  if (challenge) return 'confirm';
-                                  return document.readyState === 'complete' && html.length > 0;
+                                  return ($readyCheck)(null);
                                 })()""") { value ->
-                                    if (closed || result.isDone) return@evaluateJavascript
+                                    if (closed || result.isDone || entries[entry.key] !== entry) return@evaluateJavascript
                                     if (value == "403" && generation == entry.generation) {
                                         completeBlocked(input, result)
                                         return@evaluateJavascript
                                     }
-                                    if (generation == entry.generation) {
-                                        awaitingChallenge = value == "\"confirm\""
-                                    }
-                                    if (value == "true" && generation == entry.generation) {
-                                        if (stableGeneration != generation) { stableSince = 0L; stableGeneration = generation }
-                                        if (stableSince == 0L) stableSince = SystemClock.elapsedRealtime()
-                                        if (SystemClock.elapsedRealtime() - stableSince >= 500) {
+                                    if (value == "true" && visibleTime() < challengeDeadline && generation == entry.generation && entry.ready &&
+                                        !entry.refreshing && entry.documentStatus in 200..299 && entry.view.url == address && backgroundSince == 0L) {
+                                        if (stableGeneration != generation || stableUrl != address || stableSince == 0L) {
+                                            stableSince = visibleTime()
+                                            stableGeneration = generation
+                                            stableUrl = address
+                                        }
+                                        if (visibleTime() - stableSince >= 500) {
                                             fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false, requestDeadline = requestDeadline)
                                             return@evaluateJavascript
                                         }
@@ -1129,7 +1210,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                             .put("bodyBase64", "").put("confirmationRequired", true).toString())
                         return@handleResponse
                     }
-                    if (gateUri != null && gateUri.scheme.equals("https", true) && allowedHost(gateUri.host.orEmpty(), domains)) {
+                    if (gateUri != null && verificationHost(gateUrl) != null &&
+                        verificationHost(gateUrl) == verificationHost(input.getString("url")) && allowedHost(gateUri.host.orEmpty(), domains)) {
                         val confirmTask = PageTask(
                             domains,
                             result,
@@ -1173,7 +1255,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                                     }
                                 }
                             },
-                            { _ -> if (!closed && !result.isDone) fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge, requestDeadline = requestDeadline) },
+                            { err -> result.complete(JSONObject().put("error", err).put("recoveryAttempted", true).toString()) },
                         )
                         val currentUrl = entry.view.url.orEmpty()
                         if (entry.ready && currentUrl == gateUrl) {
@@ -1182,7 +1264,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                             navigateForTask(entry, gateUrl, confirmTask)
                         }
                     } else {
-                        fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge, requestDeadline = requestDeadline)
+                        result.complete("{\"error\":\"BLOCKED\"}")
                     }
                 } else if (obj != null && obj.has("status")) {
                     if ((!allowChallenge && input.optBoolean("allowChallenge", true)) ||
@@ -1205,9 +1287,10 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                         }
                     }
                     result.complete(obj.toString())
-                } else {
-                    result.complete(payload)
-                }
+                } else if (recovered && obj?.has("error") == true) {
+                    // 已经恢复过的读取即使没有收到 HTTP 响应，也不能从头重复确认。
+                    result.complete(obj.put("recoveryAttempted", true).toString())
+                } else result.complete(payload)
             }
         }
         result.whenComplete { value, _ ->
@@ -1281,7 +1364,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                     parsedDoc = new DOMParser().parseFromString(decoder.decode(bytes), 'text/html');
                   }
                   const turnstile = !!(maybeTurnstile && embeddedTurnstile(parsedDoc, html, p.readySelector));
-                  const marked = r.headers.get('cf-mitigated') === 'challenge' ||
+                  const marked = (title && verificationTitle(title, html)) || r.headers.get('cf-mitigated') === 'challenge' ||
                     (isHtml && /_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html)) ||
                     turnstile;
                   if (${if (allowChallenge && input.optString("method", "GET") == "GET") "true" else "false"} &&
@@ -1289,7 +1372,7 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                     bridge.finish(token, JSON.stringify({_needsChallenge:true, _embeddedTurnstile:turnstile, status:r.status}));
                     return;
                   }
-                  if ((title && verificationTitle(title, html)) || marked) {
+                  if (marked) {
                     bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:{},bodyBase64:'',confirmationRequired:true}));
                     return;
                   }
@@ -1322,12 +1405,12 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             entry.view.evaluateJavascript(script) { raw ->
                 if (raw == null || raw == "null") {
                     pendingTasks.remove(token)
-                    pending.remove(token)?.complete("{\"error\":\"NETWORK\"}")
+                    pending.remove(token)?.complete(JSONObject().put("error", "NETWORK").put("recoveryAttempted", recovered).toString())
                 }
             }
         } catch (_: Exception) {
             pendingTasks.remove(token)
-            pending.remove(token)?.complete("{\"error\":\"NETWORK\"}")
+            pending.remove(token)?.complete(JSONObject().put("error", "NETWORK").put("recoveryAttempted", recovered).toString())
         }
     }
 
@@ -1338,6 +1421,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             pendingTasks.clear()
             pending.values.forEach { it.complete("{\"error\":\"CANCELLED\"}") }
             pending.clear()
+            admission.forEach { it.result.complete("{\"error\":\"CANCELLED\"}") }
+            admission.clear()
             entries.values.toList().forEach(::destroyEntry)
             entries.clear()
         }
@@ -1381,7 +1466,14 @@ internal class PositionWriter(val context: Context, val key: ChapterKey, val tit
     fun close() { scope.launch { store?.close(); store = null; scope.cancel() } }
 }
 
-private enum class VideoDisplay { Inline, Portrait, Landscape }
+internal enum class VideoDisplay { Inline, Portrait, Landscape }
+
+/** 进入全屏前的系统栏可见性：横竖屏全屏互切或全屏中换集时沿用，回到内联时按它恢复。 */
+internal class SystemBarMemory {
+    var recorded = false
+    var status = true
+    var navigation = true
+}
 
 internal data class VideoQueueActions(
     val label: String,
@@ -1398,27 +1490,34 @@ internal fun VideoReader(store: ProgressStore, work: LibraryWork, chapter: Offli
                          select: (String) -> Unit, back: () -> Unit, description: String = "", clipSeed:JSONObject?=null,
                          queue: VideoQueueActions? = null) {
     var display by rememberSaveable(work.source,work.workId) { mutableStateOf(VideoDisplay.Inline) }
-    if (display!=VideoDisplay.Inline && work.contentDomain=="aiDrama" && !work.downloaded && work.chapters.size>1 && clipSeed!=null) {
-        val clips=remember(work,clipSeed) { work.chapters.map { MovieClip(work.workId,it.id,it.title,clipSeed) } }
+    if (display!=VideoDisplay.Inline && work.contentDomain=="aiDrama" && !work.downloaded && work.chapters.size>1) {
+        val seed = clipSeed ?: JSONObject().put("id", work.workId).put("title", work.title)
+        val clips=remember(work,seed) { work.chapters.map { MovieClip(work.workId,it.id,it.title,seed) } }
         var current by rememberSaveable(work.source,work.workId) { mutableStateOf(chapter.id) }
-        VerticalMovies(store,work.source,clips,clips.indexOfFirst { it.episode==chapter.id },true,prefs,{},{
+        VerticalMovies(store,work.source,clips,clips.indexOfFirst { it.episode==chapter.id }.coerceAtLeast(0),true,prefs,{},{
             display=VideoDisplay.Inline
             if(current!=chapter.id) select(current)
-        },focused={ current=it.episode })
+        },focused={ current=it.episode }, scopeTitle = work.title, dramaWork = work)
         return
     }
+    // 倍速跟随作品保留：换集会重建播放器，选好的倍速不应回到 1 倍。
+    var speed by rememberSaveable(work.source,work.workId) { mutableFloatStateOf(1f) }
+    val barMemory = remember(work.source,work.workId) { SystemBarMemory() }
     key(work.source,work.workId,chapter.id) {
-        ChapterVideo(store,work,chapter,prefs,select,back,description,display,{display=it},queue)
+        ChapterVideo(store,work,chapter,prefs,select,back,description,clipSeed,display,{display=it},queue,speed,{ speed=it },barMemory)
     }
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineChapter,prefs:ReaderPreferences,
-                         select:(String)->Unit,back:()->Unit,description:String,displayMode:VideoDisplay,
-                         changeDisplay:(VideoDisplay)->Unit, queue: VideoQueueActions?) {
+                         select:(String)->Unit,back:()->Unit,description:String,detail:JSONObject?,displayMode:VideoDisplay,
+                         changeDisplay:(VideoDisplay)->Unit, queue: VideoQueueActions?,
+                         speed: Float, changeSpeed: (Float) -> Unit, barMemory: SystemBarMemory) {
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val appLocked = LocalAppLocked.current
+    val windowFocusCount = LocalWindowFocusCount.current
     val scope = rememberCoroutineScope()
     val key = remember { ChapterKey(work.source, work.workId, chapter.id) }
     val writer = remember { PositionWriter(context, key, chapter.title, prefs.incognito || queue?.canSave?.invoke() == false) }
@@ -1429,8 +1528,13 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     var positionLoaded by remember { mutableStateOf(false) }
     var wantedPlay by remember { mutableStateOf(true) }
     var ready by remember { mutableStateOf(false) }
+    var buffering by remember { mutableStateOf(false) }
+    var stallRecoveries by remember { mutableIntStateOf(0) }
+    var triedLines by remember { mutableStateOf(emptySet<Int>()) }
+    var episodeSheetOpen by remember { mutableStateOf(false) }
     var lines by remember { mutableStateOf<VideoLines?>(null) }
     var web by remember { mutableStateOf<WebPlayback?>(null) }
+    var fallbackWeb by remember { mutableStateOf<WebPlayback?>(null) }
     var options by remember { mutableStateOf(emptyList<VideoLine>()) }
     var local by remember { mutableStateOf<BundleFile?>(null) }
     var line by remember { mutableIntStateOf(-1) }
@@ -1443,14 +1547,14 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         val page = requestedPage
         onDispose { page?.session?.close() }
     }
-    var visiting by remember(work.source, chapter.id, prefs.proxy) { mutableStateOf(false) }
+    var visiting by remember(work.source, chapter.id) { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<PlaybackConfirmation?>(null) }
-    LaunchedEffect(visiting, work.source, chapter.id, prefs.proxy) {
+    LaunchedEffect(visiting, work.source, chapter.id) {
         if (!visiting) return@LaunchedEffect
         if (requestedPage != null) return@LaunchedEffect
         var acquired: PlaybackConfirmation? = null
         try {
-            sourceCall(context, prefs.proxy) { service, request ->
+            sourceCall(context) { service, request ->
                 acquired = service.playbackConfirmation(work.source, request)
             }
             confirmation = acquired
@@ -1466,6 +1570,9 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         }
     }
     var saveError by remember { mutableStateOf(false) }
+    var menu by rememberSaveable { mutableStateOf<String?>(null) }
+    // 横滑拖进度时每 120 毫秒预览跳转一次，期间不逐次写进度，松手后保存最终位置。
+    val seeking = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     var activeSheet by rememberSaveable { mutableStateOf<String?>(null) }
     var playbackSpeed by rememberSaveable { mutableFloatStateOf(1f) }
     var transform by remember { mutableStateOf(VideoTransformState()) }
@@ -1498,12 +1605,10 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     val audio=remember(context) { context.getSystemService(android.media.AudioManager::class.java) }
     val stream=android.media.AudioManager.STREAM_MUSIC
     fun streamVolume()=audio.getStreamVolume(stream).toFloat()/audio.getStreamMaxVolume(stream).coerceAtLeast(1)
-    var volume by remember { mutableFloatStateOf(streamVolume()) }
     var unmutedVolume by rememberSaveable { mutableFloatStateOf(1f) }
     fun changeVolume(level:Float) {
         val max=audio.getStreamMaxVolume(stream)
-        audio.setStreamVolume(stream,Math.round(level.coerceIn(0f,1f)*max),0)
-        volume=streamVolume()
+        runCatching { audio.setStreamVolume(stream,Math.round(level.coerceIn(0f,1f)*max),0) }
     }
     fun mute() {
         val actual=streamVolume()
@@ -1523,8 +1628,19 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     val activity = LocalContext.current.activity()
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
     val multiWindow = remember(activity, configuration) { activity?.isInMultiWindowMode == true }
-    DisposableEffect(activity, displayMode, multiWindow, inPip) {
-        if (!fullscreen || inPip || activity == null) return@DisposableEffect onDispose {}
+    // 网页视频全屏期间跟随设备横竖屏更新系统栏形态
+    LaunchedEffect(web, fullscreen, configuration.orientation) {
+        if (web != null && fullscreen) {
+            val desired = if (configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE)
+                VideoDisplay.Landscape else VideoDisplay.Portrait
+            if (displayMode != desired) changeDisplay(desired)
+        }
+    }
+    DisposableEffect(activity, displayMode, multiWindow, inPip, windowFocusCount) {
+        if (!fullscreen || inPip || activity == null) {
+            barMemory.recorded = false
+            return@DisposableEffect onDispose {}
+        }
         val window = activity.window
         val bars = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
         val portrait = displayMode == VideoDisplay.Portrait
@@ -1533,22 +1649,31 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         val insets = androidx.core.view.ViewCompat.getRootWindowInsets(window.decorView)
         val status = androidx.core.view.WindowInsetsCompat.Type.statusBars()
         val nav = androidx.core.view.WindowInsetsCompat.Type.navigationBars()
+        // 横竖屏全屏互切时，上一形态刚请求显示的系统栏尚未反映到窗口状态，只能沿用进入全屏前的记录。
+        if (!barMemory.recorded) {
+            barMemory.status = insets?.isVisible(status) != false
+            barMemory.navigation = insets?.isVisible(nav) != false
+            barMemory.recorded = true
+        }
         val behavior = bars.systemBarsBehavior
+        val prevLightNav = bars.isAppearanceLightNavigationBars
         val orientation = activity.requestedOrientation
         val rotate = web == null && !multiWindow
         if (rotate) activity.requestedOrientation = if (portrait) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         bars.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        bars.isAppearanceLightNavigationBars = false
         bars.hide(barTypes)
         onDispose {
             if (rotate) activity.requestedOrientation = orientation
             bars.systemBarsBehavior = behavior
-            if (insets?.isVisible(status) != false) bars.show(status)
-            if (insets?.isVisible(nav) != false) bars.show(nav)
+            bars.isAppearanceLightNavigationBars = prevLightNav
+            if (barMemory.status) bars.show(status)
+            if (barMemory.navigation) bars.show(nav)
         }
     }
     fun save(): Deferred<Boolean>? {
-        if (!ready || prefs.incognito || queueActions?.canSave?.invoke() == false) return null
+        if (!ready || seeking.get() || prefs.incognito || queueActions?.canSave?.invoke() == false) return null
         val end = player.duration.takeIf { it > 0 }?.div(1000)
         val result = writer.save(player.currentPosition.coerceAtLeast(0) / 1000, end)
         scope.launch { saveError = !result.await() }
@@ -1558,6 +1683,18 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         player.pause()
         val pending = save()
         scope.launch { if (pending?.await() != false) action() }
+    }
+    fun switchLine(index: Int) {
+        if (index == line || index !in options.indices) return
+        error = null
+        needsConfirmation = false
+        requestedPage = null
+        if (ready) resume = player.currentPosition
+        if (player.currentMediaItem != null) wantedPlay = player.playWhenReady
+        save()
+        ready = false
+        player.stop()
+        line = index
     }
     androidx.activity.compose.BackHandler {
         when {
@@ -1569,15 +1706,20 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     DisposableEffect(player, lifecycle) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_READY) ready = true
+                buffering = state == Player.STATE_BUFFERING
+                if (state == Player.STATE_READY) {
+                    ready = true
+                    stallRecoveries = 0
+                }
                 if (state == Player.STATE_ENDED) {
                     val pending = save()
-                    val actions = queueActions
-                    if (actions != null && player.playWhenReady && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                        val nextChapter = work.chapters.getOrNull(work.chapters.indexOf(chapter) + 1)
-                        scope.launch {
-                            if (pending?.await() != false && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                                if (nextChapter != null) selectChapter(nextChapter.id) else queueActions?.next?.invoke()
+                    if (player.playWhenReady && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        val nextChapter = work.chapters.getOrNull(work.chapters.indexOfFirst { it.id == chapter.id } + 1)
+                        if (nextChapter != null || queueActions?.next != null) {
+                            scope.launch {
+                                if (pending?.await() != false && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                                    if (nextChapter != null) selectChapter(nextChapter.id) else queueActions?.next?.invoke()
+                                }
                             }
                         }
                     }
@@ -1585,7 +1727,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 pipPlaying = isPlaying
-                if (!isPlaying) save()
+                if (!isPlaying && !seeking.get()) save()
             }
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
@@ -1594,9 +1736,22 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                 }
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-                if (reason == Player.DISCONTINUITY_REASON_SEEK) save()
+                if (reason == Player.DISCONTINUITY_REASON_SEEK && !seeking.get()) save()
             }
             override fun onPlayerError(failure: PlaybackException) {
+                // 优先尝试剩余候选线路，其次尝试回退网页播放（对齐 v0.15.6）
+                val nextLine = options.indices.firstOrNull { it != line && it !in triedLines }
+                if (!ready && nextLine != null && lines != null) {
+                    triedLines = triedLines + line
+                    line = nextLine
+                    return
+                }
+                val webFallback = fallbackWeb
+                if (!ready && web == null && webFallback != null) {
+                    web = webFallback
+                    error = null
+                    return
+                }
                 try {
                     playingRoute?.checkStream()
                     error = "媒体播放失败"
@@ -1613,7 +1768,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     player.pause()
                     save()
                 }
-                Lifecycle.Event.ON_START -> if (player.currentMediaItem != null) player.playWhenReady = wantedPlay
+                Lifecycle.Event.ON_START -> if (player.currentMediaItem != null && !appLocked) player.playWhenReady = wantedPlay
                 else -> Unit
             }
         }
@@ -1625,6 +1780,28 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
             lifecycle.removeObserver(observer)
             player.release()
             writer.close()
+        }
+    }
+    LaunchedEffect(appLocked) {
+        if (appLocked) {
+            if (player.currentMediaItem != null) wantedPlay = player.playWhenReady
+            player.pause()
+            save()
+        } else if (player.currentMediaItem != null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            player.playWhenReady = wantedPlay
+        }
+    }
+    // 8 秒持续缓冲自动恢复（最多 2 次，对齐 v0.15.6 video_session.dart）
+    LaunchedEffect(buffering, ready, stallRecoveries, appLocked) {
+        if (buffering && ready && !appLocked && stallRecoveries < 2 && player.playWhenReady) {
+            delay(8000)
+            if (buffering && player.playWhenReady && !appLocked) {
+                stallRecoveries++
+                val pos = player.currentPosition
+                player.pause()
+                player.seekTo(pos)
+                player.play()
+            }
         }
     }
     LaunchedEffect(player) {
@@ -1645,11 +1822,14 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                 local = withContext(Dispatchers.IO) { store.videoFile(key) }
             } else {
                 withContext(Dispatchers.IO) {
-                    acquired = AndroidSources.get(context, prefs.proxy).videoLines(work.source, work.workId, chapter.id, request)
+                    acquired = AndroidSources.get(context).videoLines(work.source, work.workId, chapter.id, request)
                 }
                 val available = acquired!!.options()
                 val restored = restoredVideoLine(available, options.getOrNull(line), line)
-                web = acquired.webPlayback()
+                val wb = acquired.webPlayback()
+                fallbackWeb = wb
+                web = if (available.isEmpty()) wb else null
+                triedLines = emptySet()
                 options = available
                 lines = acquired
                 line = restored
@@ -1668,6 +1848,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
             withContext(NonCancellable) { cancellation.cancelAndJoin() }
             lines = null
             web = null
+            fallbackWeb = null
             local = null
             acquired?.close()
             request.close()
@@ -1701,10 +1882,28 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
             awaitCancellation()
         } catch (cancel: CancellationException) { throw cancel }
         catch (failure: SourceFailure) {
-            needsConfirmation = failure is SourceFailure.ConfirmationRequired
-            error = sourceMessage(failure)
+            val nextLine = options.indices.firstOrNull { it != line && it !in triedLines }
+            if (nextLine != null && lines != null && failure !is SourceFailure.ConfirmationRequired) {
+                triedLines = triedLines + line
+                line = nextLine
+            } else if (fallbackWeb != null && failure !is SourceFailure.ConfirmationRequired) {
+                web = fallbackWeb
+                error = null
+            } else {
+                needsConfirmation = failure is SourceFailure.ConfirmationRequired
+                error = sourceMessage(failure)
+            }
         }
-        catch (_: Exception) { error = "媒体播放失败" }
+        catch (_: Exception) {
+            val nextLine = options.indices.firstOrNull { it != line && it !in triedLines }
+            if (nextLine != null && lines != null) {
+                triedLines = triedLines + line
+                line = nextLine
+            } else if (fallbackWeb != null) {
+                web = fallbackWeb
+                error = null
+            } else error = "媒体播放失败"
+        }
         finally {
             request.cancel()
             withContext(NonCancellable) { cancellation.cancelAndJoin() }
@@ -1767,8 +1966,99 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         } else if (!inPip && !fullscreen) Row(Modifier.fillMaxWidth().heightIn(min = 56.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             ParkBackButton(prefs) { leave(back) }
-            ParkBarTitle(chapter.title)
+            ParkBarTitle(prefs.tr("播放"))
+            PageTranslationAction(prefs, translation, true) { translation = it }
             queue?.let { ParkTool(it.label, onClick = it.open) }
+        }
+        val activeTranslation = translation.enabled(prefs)
+        val detailsBody: @Composable ColumnScope.() -> Unit = {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(ParkGap.page),
+                verticalArrangement = Arrangement.spacedBy(ParkGap.m),
+            ) {
+                RemoteText(
+                    work.title,
+                    activeTranslation,
+                    prefs,
+                    MaterialTheme.typography.titleLarge.copy(
+                        fontFamily = FontFamily.Serif,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                    ),
+                    selectable = true,
+                )
+                val authors = remember(detail) {
+                    val list = detail?.optJSONArray("authors")?.strings().orEmpty()
+                    if (list.isNotEmpty()) list else listOfNotNull(detail?.optString("author")?.takeIf(String::isNotBlank))
+                }
+                if (authors.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                        verticalArrangement = Arrangement.spacedBy(ParkGap.xs),
+                    ) {
+                        for (author in authors) {
+                            Surface(
+                                shape = androidx.compose.foundation.shape.CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            ) {
+                                Text(
+                                    author,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (work.chapters.size > 1) {
+                    OutlinedButton(onClick = { episodeSheetOpen = true }) {
+                        Icon(painterResource(R.drawable.video_episodes), null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(ParkGap.xs))
+                        Text("${prefs.tr("选集")} · ${chapter.title}", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    }
+                }
+                val metaParts = buildList {
+                    detail?.optLong("views")?.takeIf { it > 0 }?.let { add(prefs.tr("{count} 次观看", mapOf("count" to it.toString()))) }
+                    detail?.optString("uploaded")?.takeIf(String::isNotBlank)?.let { add(it) }
+                    if (work.downloaded) add(prefs.tr("离线播放"))
+                    options.getOrNull(line)?.label?.takeIf(String::isNotBlank)?.let { add(it) }
+                }
+                if (metaParts.isNotEmpty()) {
+                    Text(
+                        metaParts.joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                val descText = description.ifBlank { detail?.optString("description").orEmpty() }
+                if (descText.isNotBlank()) {
+                    var descExpanded by rememberSaveable(work.workId) { mutableStateOf(false) }
+                    var descOverflow by remember { mutableStateOf(false) }
+                    Column(verticalArrangement = Arrangement.spacedBy(ParkGap.xs)) {
+                        RemoteText(
+                            descText,
+                            activeTranslation,
+                            prefs,
+                            MaterialTheme.typography.bodyMedium,
+                            maxLines = if (descExpanded) Int.MAX_VALUE else 3,
+                            selectable = descExpanded,
+                            onOverflow = { if (it) descOverflow = true },
+                        )
+                        if (descOverflow || descExpanded) {
+                            TextButton(
+                                onClick = { descExpanded = !descExpanded },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(prefs.tr(if (descExpanded) "收起简介" else "展开简介"))
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (error == null && webTarget != null) {
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -1788,14 +2078,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                             }, onFailure = { error = it })
                         }
                     }
-                    if (!fullscreen) Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                        RemoteText(work.title, translation.enabled(prefs), prefs,
-                            MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Serif))
-                        if (description.isNotBlank()) {
-                            Spacer(Modifier.height(12.dp))
-                            RemoteText(description, translation.enabled(prefs), prefs, MaterialTheme.typography.bodyMedium)
-                        }
-                    }
+                    if (!fullscreen) detailsBody()
                 }
             }
         } else if (error == null) {
@@ -1924,19 +2207,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                         },
                         onToggleFullscreen = ::toggleFullscreenAuto,
                         onEnterPip = { pipHost?.enterPip() },
-                        onSelectLine = { index ->
-                            if (index != line) {
-                                error = null
-                                needsConfirmation = false
-                                requestedPage = null
-                                if (ready) resume = player.currentPosition
-                                wantedPlay = player.playWhenReady
-                                save()
-                                ready = false
-                                player.stop()
-                                line = index
-                            }
-                        },
+                        onSelectLine = ::switchLine,
                         onSelectChapter = { targetId ->
                             if (targetId != chapter.id) leave { select(targetId) }
                         },
@@ -1979,25 +2250,168 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         }
         if (!inPip && queue?.saveFailed == true) Text(prefs.tr("保存失败"))
         if (!inPip && saveError) TextButton(onClick = { save() }) { Text(prefs.tr("保存失败，请重试")) }
-        if (!inPip && !fullscreen && webTarget != null) Row(Modifier.horizontalScroll(rememberScrollState())) {
+        val fallbackControls = webTarget != null || error != null
+        if (!inPip && (!fullscreen || error != null)) Row(Modifier.displayCutoutPadding().horizontalScroll(rememberScrollState())) {
             queue?.previous?.let { TextButton(onClick = { leave(it) }) { Text(prefs.tr("上一集")) } }
             queue?.next?.let { TextButton(onClick = { leave(it) }) { Text(prefs.tr("下一集")) } }
-            if (work.chapters.size > 1) Box {
-                TextButton(onClick = { activeSheet = "episodes" }) { Text(prefs.tr("选集")) }
-                DropdownMenu(activeSheet == "episodes", { activeSheet = null }) {
+            // 网页播放和原生播放失败时没有画面控制层，仍允许切集和换线路。
+            if (fallbackControls && work.chapters.size > 1) Box {
+                TextButton(onClick = { menu = "episodes" }) { Text(prefs.tr("选集")) }
+                DropdownMenu(menu == "episodes", { menu = null }) {
                     val index=work.chapters.indexOfFirst { it.id==chapter.id }
                     for ((offset,label) in listOf(-1 to "上一集",1 to "下一集")) {
                         val target=work.chapters.getOrNull(index+offset)
                         DropdownMenuItem(text={Text(prefs.tr(label))},enabled=target!=null,onClick={
-                            activeSheet=null
+                            menu = null
                             target?.let { leave { select(it.id) } }
                         })
                     }
                     work.chapters.forEach { row -> DropdownMenuItem(text = { Text(row.title) }, onClick = {
-                        activeSheet = null
+                        menu = null
                         if (row.id != chapter.id) leave { select(row.id) }
                     }) }
                 }
+            }
+            if (fallbackControls && lines != null && options.size > 1) Box {
+                TextButton(onClick = { menu = "quality" }) { Text(options.getOrNull(line)?.label ?: prefs.tr("清晰度")) }
+                DropdownMenu(menu == "quality", { menu = null }) {
+                    options.forEachIndexed { index, option -> DropdownMenuItem(text = { Text(option.label) }, onClick = {
+                        menu = null
+                        switchLine(index)
+                    }) }
+                }
+            }
+        }
+        if (episodeSheetOpen && work.chapters.size > 1) {
+            VideoEpisodeSheet(
+                store = store,
+                work = work,
+                currentChapterId = chapter.id,
+                prefs = prefs,
+                translate = translation.enabled(prefs),
+                dismiss = { episodeSheetOpen = false },
+                onSelect = { targetId ->
+                    episodeSheetOpen = false
+                    if (targetId != chapter.id) leave { select(targetId) }
+                },
+            )
+        }
+    }
+}
+
+/**
+ * Direct Compose port of v0.15.6 `VideoEpisodeSheet` (`lib/ui/video/video_episode_sheet.dart`):
+ * Adaptive bottom sheet (75% height), active play icon, translated title, `看到 m:ss` resume subtitle,
+ * and `已下载` status badge.
+ */
+@Composable
+internal fun VideoEpisodeSheet(
+    store: ProgressStore,
+    work: LibraryWork,
+    currentChapterId: String,
+    prefs: ReaderPreferences,
+    translate: Boolean,
+    dismiss: () -> Unit,
+    onSelect: (String) -> Unit,
+) {
+    val progressMap by produceState(emptyMap<String, Long>(), work.source, work.workId) {
+        value = runCatching {
+            withContext(Dispatchers.IO) {
+                work.chapters.mapNotNull { ch ->
+                    val pos = store.read(ChapterKey(work.source, work.workId, ch.id))?.positionSeconds ?: 0L
+                    if (pos > 0L) ch.id to pos else null
+                }.toMap()
+            }
+        }.getOrDefault(emptyMap())
+    }
+    val downloadedIds by produceState(emptySet<String>(), work.source, work.workId) {
+        value = runCatching {
+            withContext(Dispatchers.IO) {
+                if (work.downloaded) work.chapters.map { it.id }.toSet()
+                else work.chapters.filter { ch ->
+                    runCatching { store.videoFile(ChapterKey(work.source, work.workId, ch.id)) }.isSuccess
+                }.map { it.id }.toSet()
+            }
+        }.getOrDefault(emptySet())
+    }
+    val initialIdx = remember(work.chapters, currentChapterId) {
+        work.chapters.indexOfFirst { it.id == currentChapterId }.coerceAtLeast(0)
+    }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState(initialFirstVisibleItemIndex = (initialIdx - 2).coerceAtLeast(0))
+
+    AdaptiveSheet(onDismiss = dismiss, prefs = prefs, maxHeightFraction = 0.75f) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = ParkGap.page, end = ParkGap.xs, top = ParkGap.xs),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        ) {
+            Text(
+                prefs.tr("选集"),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = dismiss) {
+                Icon(painterResource(R.drawable.close_action), prefs.tr("关闭"))
+            }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        androidx.compose.foundation.lazy.LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+            contentPadding = PaddingValues(bottom = ParkGap.page),
+        ) {
+            items(work.chapters.size, key = { work.chapters[it].id }) { idx ->
+                val ep = work.chapters[idx]
+                val active = ep.id == currentChapterId
+                val sec = progressMap[ep.id]
+                val offline = ep.id in downloadedIds
+                val colors = MaterialTheme.colorScheme
+                ListItem(
+                    colors = ListItemDefaults.colors(
+                        containerColor = if (active) colors.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent,
+                        headlineColor = if (active) colors.onSecondaryContainer else colors.onSurface,
+                        leadingIconColor = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                    ),
+                    modifier = Modifier.clickable { onSelect(ep.id) },
+                    leadingContent = {
+                        Icon(
+                            painterResource(if (active) R.drawable.play_action else R.drawable.play_circle),
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    },
+                    headlineContent = {
+                        if (translate) {
+                            RemoteText(
+                                ep.title, true, prefs,
+                                maxLines = 2, cardTitle = true, silentFailure = true,
+                            )
+                        } else {
+                            Text(ep.title, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        }
+                    },
+                    supportingContent = sec?.let { s ->
+                        {
+                            val mins = (s / 60L).toString()
+                            val secs = (s % 60L).toString().padStart(2, '0')
+                            Text(
+                                prefs.tr("看到 {value0}:{value1}", mapOf("value0" to mins, "value1" to secs)),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    },
+                    trailingContent = if (offline) {
+                        {
+                            Text(
+                                prefs.tr("已下载"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
+                    } else null,
+                )
             }
         }
     }

@@ -1,10 +1,12 @@
 // 按站点、分区与筛选条件加载列表，验证后的重试保留已读页及滚动位置。
+import { useResultFilters } from '../result-filters.js';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { AdaptiveSheet, StatusMessage, confirmAction, showToast } from '@hentai-park/design-system';
 import { useSourceFeed } from '../source-feed.js';
 import { allPages, api, type ApiWork, type Source } from '../api.js';
 import { navigateClick } from '../app/app-context.js';
-import { ContentShelf, categoryLabels } from '../browse-ui.js';
+import { clearSiteResponseTimes } from '../site-speed.js';
+import { ContentShelf, NavigationIcon, categoryLabels, domainOrder } from '../browse-ui.js';
 import { pluginText, t } from '../i18n.js';
 import { MaintenanceStatus } from '../maintenance-status.js';
 import { useBackDismissable } from '../native.js';
@@ -71,7 +73,6 @@ export function parsePastedCredentials(raw: string): Record<string, string> | nu
 }
 
 export type ReviewSource = Source & {
-  version?: string;
   candidate?: {
     manifest: Record<string, unknown>;
     version: string;
@@ -241,6 +242,41 @@ type SourceFilterDeclaration = {
   options?: Array<{ value: string | number | boolean; label: string }>;
 };
 
+function MultiSourceFilter({ label, options, value, onChange }: {
+  label: string;
+  options: NonNullable<SourceFilterDeclaration['values']>;
+  value: unknown;
+  onChange: (next: unknown[]) => void;
+}) {
+  const [search, setSearch] = useState('');
+  const selected = Array.isArray(value) ? value : [];
+  const term = search.trim().toLowerCase();
+  const visible = options.filter(o => o.label.toLowerCase().includes(term));
+  return (
+    <fieldset className="source-multi-filter">
+      <legend>{label}</legend>
+      {options.length > 8 && (
+        <input type="search" aria-label={t('搜索') + ' · ' + label} placeholder={t('搜索')}
+          value={search} onChange={event => setSearch(event.currentTarget.value)} />
+      )}
+      <div className="multi-pill-group">
+        {visible.length === 0 && <span>{t('暂无内容')}</span>}
+        {visible.map(option => {
+          const active = selected.includes(option.value);
+          return (
+            <button key={JSON.stringify(option.value)} type="button" className={`chip ${active ? 'active' : ''}`}
+              aria-pressed={active} onClick={() => onChange(active
+                ? selected.filter(v => v !== option.value)
+                : [...selected, option.value])}>
+              {option.label}
+            </button>
+          );
+        })}
+      </div>
+    </fieldset>
+  );
+}
+
 function DynamicSourceFilter({
   source,
   scope,
@@ -299,6 +335,10 @@ function DynamicSourceFilter({
       });
     return () => control.abort();
   }, [identity, attempt]);
+
+  if (item.type === 'multi' && ready && !loading && !error) {
+    return <MultiSourceFilter key={identity} label={item.label} options={options} value={value} onChange={onChange} />;
+  }
 
   return (
     <div>
@@ -396,22 +436,26 @@ function SourceFilterFields({
   const [query, setQuery] = useState(!browse && routeApplies ? params.get('q') ?? '' : '');
   const [filterKeyword, setFilterKeyword] = useState(query);
   const { allowSuggestions, recordInput } = useSearchInputPrivacy();
+  const declarations = browse
+    ? selectedFeed?.options ?? []
+    : Array.isArray(manifest.searchFilters)
+      ? (manifest.searchFilters as SourceFilterDeclaration[])
+      : [];
   const [filters, setFilters] = useState<Record<string, unknown>>(() => {
     try {
       const value = JSON.parse(initial.get('filters') ?? '{}');
       if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
       const next = { ...value };
       delete next.common;
+      for (const item of declarations) {
+        const saved = next[item.key];
+        if (item.type === 'multi' && (typeof saved === 'string' || typeof saved === 'number')) next[item.key] = [saved];
+      }
       return next;
     } catch {
       return {};
     }
   });
-  const declarations = browse
-    ? selectedFeed?.options ?? []
-    : Array.isArray(manifest.searchFilters)
-      ? (manifest.searchFilters as SourceFilterDeclaration[])
-      : [];
   const common = browse
     ? selectedFeed?.commonFilters ?? {}
     : manifest.searchCommonFilters && typeof manifest.searchCommonFilters === 'object'
@@ -601,39 +645,9 @@ function SourceFilterFields({
           </label>;
         }
         if (item.type === 'multi') {
-          const currentArr = Array.isArray(value) ? value.map((v) => JSON.stringify(v)) : [];
-          return (
-            <fieldset key={item.key} style={{ flexBasis: '100%', margin: 0 }}>
-              <legend>{item.label}</legend>
-              <div className="multi-pill-group">
-                {options.map((option) => {
-                  const serialized = JSON.stringify(option.value);
-                  const active = currentArr.includes(serialized);
-                  return (
-                    <button
-                      key={serialized}
-                      type="button"
-                      className={`chip ${active ? 'active' : ''}`}
-                      aria-pressed={active}
-                      onClick={() => {
-                        const nextArr = active
-                          ? currentArr.filter((v) => v !== serialized)
-                          : [...currentArr, serialized];
-                        updateValue(
-                          item.key,
-                          nextArr
-                            .map((s) => options.find((cand) => JSON.stringify(cand.value) === s)?.value)
-                            .filter((v) => v !== undefined),
-                        );
-                      }}
-                    >
-                      {option.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </fieldset>
-          );
+          return <MultiSourceFilter key={item.key} label={pluginText(manifest, item.label)}
+            options={options.map(o => ({ ...o, label: pluginText(manifest, o.label) }))} value={value}
+            onChange={next => updateValue(item.key, next)} />;
         }
         return (
           <label key={item.key}>
@@ -816,6 +830,78 @@ export function SourcesPage({ navigate }: { navigate: (to: string) => void }) {
   const [busy, setBusy] = useState(false);
   const [review, setReview] = useState<ReviewSource>();
 
+  const [selecting, setSelecting] = useState(false);
+  const [chosen, setChosen] = useState<string[]>([]);
+  const installed = state.data?.filter(item => item.installed !== false) ?? [];
+  const selected = installed.filter(item => chosen.includes(item.source));
+  const [domain, setDomain] = useState('');
+  const organize = async (action: 'first' | 'last' | 'category') => {
+    if (!selected.length || busy) return;
+    setBusy(true);
+    try {
+      const {settings, version} = await api.settings();
+      if (action === 'category') {
+        const domains = new Map(Object.entries(settings.homeSourceDomains ?? {}));
+        for (const item of selected) {
+          if (domain) domains.set(item.source,domain);
+          else domains.delete(item.source);
+        }
+        await api.updateSettings({homeSourceDomains: Object.fromEntries(domains)}, version);
+      } else {
+        const before = Array.isArray(settings.homeSourceOrder) ? settings.homeSourceOrder as string[] : [];
+        const order = [...new Set([...before, ...installed.map(item => item.source)])];
+        const picked = new Set(selected.map(item => item.source));
+        const rest = order.filter(id => !picked.has(id));
+        const moved = order.filter(id => picked.has(id));
+        await api.updateSettings({homeSourceOrder: action === 'first' ? [...moved,...rest] : [...rest,...moved]}, version);
+        clearSiteResponseTimes();
+      }
+      setMessage(t('操作已完成'));
+      setSelecting(false);
+      setChosen([]);
+      window.dispatchEvent(new Event('hp:invalidate'));
+    } catch (error) {
+      setMessage(errorMessage(error));
+    } finally { setBusy(false); }
+  };
+
+  const removable = selected.filter(item => item.custom === true && /^[a-f0-9]{64}$/.test(item.installedSha256 ?? ''));
+  const changeSelected = async (enabled: boolean | 'uninstall') => {
+    const removing = enabled === 'uninstall';
+    const targets = removing ? removable : selected.filter(item => Boolean(item.enabled) !== enabled);
+    if (!targets.length || busy) return;
+    const label = removing ? t('卸载') : enabled ? t('启用站点') : t('停用站点');
+    setBusy(true);
+    try {
+      const names = targets.map(item => String(item.manifest?.name ?? item.source) + ' (' + item.source + ')').join('、');
+      if (!await confirmAction({
+        title: removing ? t('卸载所选第三方站点？') : label,
+        confirmLabel: label,
+        danger: removing,
+        description: removing ? <>{t('卸载后已收藏和历史记录保留，插件脚本将被移除。')}<p>{names}</p></> : names,
+      })) return;
+      const failures: string[] = [];
+      const retry: string[] = [];
+      for (const item of targets) {
+        try {
+          const result = removing
+            ? await api.uninstallSource(item.source, item.installedSha256)
+            : await api.sourceAction(item.source, 'enable', { enabled });
+          if (result.status !== (removing ? 'uninstalled' : 'completed')) throw new Error(t('服务端未确认操作完成'));
+        } catch (error) {
+          failures.push(item.source + ' · ' + errorMessage(error));
+          retry.push(item.source);
+        }
+      }
+      setChosen(retry);
+      setSelecting(retry.length > 0);
+      setMessage([label + ' ' + (targets.length - retry.length) + ' / ' + targets.length, ...failures].join(' · '));
+      window.dispatchEvent(new Event('hp:invalidate'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const prepare = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
@@ -916,21 +1002,55 @@ export function SourcesPage({ navigate }: { navigate: (to: string) => void }) {
       ) : null}
       {message ? <p role="status">{message}</p> : null}
       <StateView loading={state.loading} error={state.error} empty={!state.loading && !state.error && !state.data?.length}>
+        {installed.length > 0 && <div className="action-row">
+          <button type="button" className="chip" disabled={busy} onClick={() => {
+            setSelecting(!selecting);
+            setChosen([]);
+          }}>{selecting ? t('取消') : t('批量操作')}</button>
+          {selecting && <>
+            <button type="button" className="chip" disabled={busy} onClick={() =>
+              setChosen(selected.length === installed.length ? [] : installed.map(item => item.source))
+            }>{selected.length === installed.length ? t('取消全选') : t('全选')}</button>
+            <span>{selected.length} / {installed.length}</span>
+            <button type="button" className="chip" disabled={busy || !selected.some(item => !item.enabled)}
+              onClick={() => void changeSelected(true)}>{t('启用站点')}</button>
+            <button type="button" className="chip" disabled={busy || !selected.some(item => item.enabled)}
+              onClick={() => void changeSelected(false)}>{t('停用站点')}</button>
+            <button type="button" className="chip" disabled={busy || !selected.length}
+              onClick={() => void organize('first')}>{t('置顶')}</button>
+            <button type="button" className="chip" disabled={busy || !selected.length}
+              onClick={() => void organize('last')}>{t('置底')}</button>
+            <label className="reader-control-group">{t('选择分类')}
+              <select value={domain} disabled={busy} onChange={event => setDomain(event.target.value)}>
+                <option value="">{t('来源默认')}</option>
+                {domainOrder.map(id => <option key={id} value={id}>{t(categoryLabels[id] ?? id)}</option>)}
+              </select>
+            </label>
+            <button type="button" className="chip" disabled={busy || !selected.length}
+              onClick={() => void organize('category')}>{t('应用')}</button>
+            <button type="button" className="chip danger-action" disabled={busy || !removable.length}
+              onClick={() => void changeSelected('uninstall')}>{t('卸载')}</button>
+          </>}
+        </div>}
         <ul className="chapter-list">
           {state.data?.map((item) => {
             const href = '/source/' + encodeURIComponent(item.source);
             const name = String(item.manifest?.name ?? item.source);
             return (
               <li key={item.source}>
-                <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>
-                  {name}
-                </a>
+                {selecting && item.installed !== false ? (
+                  <label className="remember-filters">
+                    <input type="checkbox" disabled={busy} checked={chosen.includes(item.source)}
+                      onChange={event => setChosen(event.target.checked ? [...chosen, item.source] : chosen.filter(id => id !== item.source))} />
+                    {name}
+                  </label>
+                ) : <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>{name}</a>}
                 <div className="action-row" style={{ margin: 0 }}>
                   <span className="chapter-state">
                     {item.installed === false ? t('未安装') : item.enabled ? t('已启用') : t('已停用')} ·{' '}
                     {String(item.manifest?.version ?? '')}
                   </span>
-                  {item.installed !== false ? (
+                  {!selecting && item.installed !== false ? (
                     <button
                       type="button"
                       className="chip danger-action"
@@ -1149,8 +1269,13 @@ export function SourcePage({
       ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [activeFeed]);
 
-  const sections = feed.data?.sections ?? [];
-  const ungrouped = feed.data?.items ?? [];
+  const resultFilter = useResultFilters(source, manifest.type === 'voice', capabilities.previewContent === true, prefs.settings.hidePreviews===true);
+  const sections = (feed.data?.sections ?? []).map(section => ({
+    ...section, items: resultFilter.apply(section.items),
+  })).filter(section => section.items.length);
+  const ungrouped = resultFilter.apply(feed.data?.items ?? []);
+  const sourceTitle = pluginText(manifest, String(manifest.name ?? source));
+  const currentTab = feeds.find((item) => item.key === activeFeed);
   const effectiveLayout = layoutOverride ?? (manifest.browseLayout === 'list' ? 'list' : 'grid');
 
   if (!suppressFeed && details?.enabled && manifest.category === 'shortvideo' && !isShortVideoList) {
@@ -1166,6 +1291,65 @@ export function SourcePage({
 
   return (
     <>
+      <div className={sourceTitle.length > 12 ? 'source-toolbar long-source-title' : 'source-toolbar'}>
+        <PageHeader
+          title={sourceTitle}
+          description={t(categoryLabels[String(manifest.category ?? '')] ?? '内容站点') + ' · ' + t(manifest.metadataOnly ? '资料站点' : '站点主页')}
+        >
+          {manifest.category === 'shortvideo' && isShortVideoList ? (
+            <button type="button" className="chip" onClick={() => setLayoutOverride(undefined)}>
+              {t('短视频')}
+            </button>
+          ) : null}
+          <button
+            className="chip"
+            onClick={() => {
+              const panel = document.getElementById('source-management') as HTMLDetailsElement | null;
+              if (panel) {
+                panel.open = true;
+                panel.querySelector('summary')?.focus();
+                panel.scrollIntoView({ block: 'start' });
+              }
+            }}
+          >
+            <span className="mobile-browse-only"><NavigationIcon name="more" /></span><span className="browse-action-label">{t('更多')}</span>
+          </button>
+        </PageHeader>
+
+        <div className="source-quick-actions" role="toolbar" aria-label={t('站点工具')}>
+          {hasBrowseFilters ? (
+            <button type="button" className="chip" onClick={() => setFilterDrawerOpen(true)}>
+              <span className="mobile-browse-only"><NavigationIcon name="scope" /></span><span className="browse-action-label">{t('目录筛选与排序')}</span>
+            </button>
+          ) : null}
+          {capabilities.search === true || capabilities.metadataSearch === true ? (
+            <a
+              className="chip"
+              href={'/search?source=' + encodeURIComponent(source)}
+              onClick={(event) => navigateClick(event, navigate, event.currentTarget.getAttribute('href')!)}
+            >
+              <span className="mobile-browse-only"><NavigationIcon name="/search" /></span><span className="browse-action-label">{t('站内搜索')}</span>
+            </a>
+          ) : null}
+          <button
+            type="button"
+            className={`chip ${effectiveLayout === 'grid' ? 'active' : ''}`}
+            aria-pressed={effectiveLayout === 'grid'}
+            onClick={() => changeView('grid')}
+          >
+            <span className="mobile-browse-only"><NavigationIcon name="grid" /></span><span className="browse-action-label">{t('卡片视图')}</span>
+          </button>
+          <button
+            type="button"
+            className={`chip ${effectiveLayout === 'list' ? 'active' : ''}`}
+            aria-pressed={effectiveLayout === 'list'}
+            onClick={() => changeView('list')}
+          >
+            <span className="mobile-browse-only"><NavigationIcon name="list" /></span><span className="browse-action-label">{t('列表视图')}</span>
+          </button>
+        </div>
+      </div>
+
       {suppressFeed ? (
         <p>
           <button className="chip" disabled={!prefs.ready} onClick={() => setLoadRequested(true)}>
@@ -1173,63 +1357,6 @@ export function SourcePage({
           </button>
         </p>
       ) : null}
-
-      <div className="source-quick-actions" role="toolbar" aria-label={t('站点工具')}>
-        {hasBrowseFilters ? (
-          <button type="button" className="chip" onClick={() => setFilterDrawerOpen(true)}>
-            {t('目录筛选与排序')}
-          </button>
-        ) : null}
-        {capabilities.search === true || capabilities.metadataSearch === true ? (
-          <a
-            className="chip"
-            href={'/search?source=' + encodeURIComponent(source)}
-            onClick={(event) => navigateClick(event, navigate, event.currentTarget.getAttribute('href')!)}
-          >
-            {t('站内搜索')}
-          </a>
-        ) : null}
-        <button
-          type="button"
-          className={`chip ${effectiveLayout === 'grid' ? 'active' : ''}`}
-          aria-pressed={effectiveLayout === 'grid'}
-          onClick={() => changeView('grid')}
-        >
-          {t('卡片视图')}
-        </button>
-        <button
-          type="button"
-          className={`chip ${effectiveLayout === 'list' ? 'active' : ''}`}
-          aria-pressed={effectiveLayout === 'list'}
-          onClick={() => changeView('list')}
-        >
-          {t('列表视图')}
-        </button>
-      </div>
-
-      <PageHeader
-        title={pluginText(manifest, String(manifest.name ?? source))}
-        description={t(categoryLabels[String(manifest.category ?? '')] ?? '内容站点') + ' · ' + t(manifest.metadataOnly ? '资料站点' : '站点主页')}
-      >
-        {manifest.category === 'shortvideo' && isShortVideoList ? (
-          <button type="button" className="chip" onClick={() => setLayoutOverride(undefined)}>
-            {t('短视频')}
-          </button>
-        ) : null}
-        <button
-          className="chip"
-          onClick={() => {
-            const panel = document.getElementById('source-management') as HTMLDetailsElement | null;
-            if (panel) {
-              panel.open = true;
-              panel.querySelector('summary')?.focus();
-              panel.scrollIntoView({ block: 'start' });
-            }
-          }}
-        >
-          {t('更多')}
-        </button>
-      </PageHeader>
 
       {sourceInfo?.enabled && browseLink && browseParams.get('authorQueue')==='1' && browseParams.get('author') ? <CollectAuthorQueue source={source} url={browseLink} author={browseParams.get('author')!}/> : null}
       {result ? (
@@ -1285,7 +1412,7 @@ export function SourcePage({
       <StateView loading={state.loading && !details} error={state.error} empty={false}>
         {result ? (
           <>
-            <div className="action-row">
+            <div className="action-row source-actions">
               {capabilities.reverseSearch === true ? (
                 <a
                   className="primary-link"
@@ -1324,21 +1451,38 @@ export function SourcePage({
                   {t('搜索此站资料')}
                 </a>
               ) : null}
+              {boards.length ? (
+                <nav className="source-directory" aria-label={t('站点榜单')}>
+                  {boards.map((board) => (
+                    <a
+                      key={board.key}
+                      href={'/rankings?source=' + encodeURIComponent(source) + '&board=' + encodeURIComponent(board.key)}
+                      onClick={(event) => navigateClick(event, navigate, event.currentTarget.getAttribute('href')!)}
+                    >
+                      {pluginText(manifest, board.label)}
+                    </a>
+                  ))}
+                </nav>
+              ) : null}
             </div>
-            {boards.length ? (
-              <nav className="source-directory" aria-label={t('站点榜单')}>
-                {boards.map((board) => (
-                  <a
-                    key={board.key}
-                    href={'/rankings?source=' + encodeURIComponent(source) + '&board=' + encodeURIComponent(board.key)}
-                    onClick={(event) => navigateClick(event, navigate, event.currentTarget.getAttribute('href')!)}
-                  >
-                    {pluginText(manifest, board.label)}
-                  </a>
-                ))}
-              </nav>
-            ) : null}
 
+            {canLoadFeed && capabilities.feed === true && feed.data && (
+              <details className="detail-secondary" key={source + ':' + browseFeed}>
+                <summary>{t('跳转指定页')}</summary>
+                <form className="action-row" onSubmit={event => {
+                  event.preventDefault();
+                  const number = Number(new FormData(event.currentTarget).get('page'));
+                  if (!loadingMore && Number.isSafeInteger(number) && number > 0) void feed.jump(number);
+                }}>
+                  <label className="reader-control-group">{t('页码')}
+                    <input name="page" type="number" min="1" step="1" inputMode="numeric" required disabled={feed.jumping} />
+                  </label>
+                  <button className="chip" type="submit" disabled={loadingMore}>{t('跳转')}</button>
+                  {feed.jumping && <button className="chip" type="button" onClick={feed.cancelJump}>{t('取消')}</button>}
+                </form>
+              </details>
+            )}
+            {capabilities.feed === true && resultFilter.controls}
             {capabilities.feed === true ? (
               <StateView
                 loading={feed.loading}
@@ -1375,7 +1519,9 @@ export function SourcePage({
                 })}
                 {ungrouped.length ? (
                   <>
-                    <h2>{pluginText(manifest, feeds.find((item) => item.key === activeFeed)?.label ?? t('内容列表'))}</h2>
+                    <h2 className={currentTab && !sections.length ? 'sr-only' : undefined}>
+                      {pluginText(manifest, currentTab?.label ?? t('内容列表'))}
+                    </h2>
                     <WorkGrid firstAspect={feed.data?.aspect} items={ungrouped} view={effectiveLayout} navigate={navigate} cacheScope="cards" />
                   </>
                 ) : null}
@@ -1432,7 +1578,17 @@ export function SourcePage({
               className="secondary-link"
               disabled={busy || details?.installed === false}
               onClick={async () => {
-                if (await confirmAction(t('回滚到上一可用插件版本？'))) void run('update', { action: 'rollback' });
+                const current = result[0].version ?? manifest.version;
+                const target = result[0].rollbackVersion;
+                const name = String(manifest.name || source);
+                const ok = await confirmAction({
+                  title: t('回滚到上一可用插件版本？'),
+                  description: [name === source ? source : name + ' (' + source + ')',
+                    t('当前版本：') + (current ?? t('未知')), t('→ 目标版本：') + (target ?? t('未知'))].join('  '),
+                  confirmLabel: t('回滚'),
+                  danger: true,
+                });
+                if (ok) void run('update', { action: 'rollback', expectedCurrentVersion: current ?? null, expectedVersion: target ?? null });
               }}
             >
               {t('回滚')}

@@ -920,11 +920,18 @@ export function GameResources({ source, workId, title, online = false }: { sourc
 
 function GameSurface({ game, onClose }: { game: GameView; onClose: () => void }) {
   const lastPointer = useRef(0);
+  const positioned = useRef(false);
   const exit = useRef<HTMLButtonElement | null>(null);
   const held = useRef(new Set<string>());
   const image = useRef<HTMLImageElement | null>(null);
   const [frame, setFrame] = useState('');
   const [error, setError] = useState('');
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const update = () => setFull(document.fullscreenElement?.classList.contains('game-surface') === true);
+    document.addEventListener('fullscreenchange', update);
+    return () => document.removeEventListener('fullscreenchange', update);
+  }, []);
   const [showPad, setShowPad] = useState(() => typeof matchMedia === 'function' && matchMedia('(any-pointer: coarse)').matches);
 
   useEffect(() => {
@@ -979,6 +986,19 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
     held.current.clear();
   };
 
+  useEffect(() => {
+    const suspend = () => release();
+    window.addEventListener('blur', suspend);
+    window.addEventListener('hp:app-locked', suspend);
+    document.addEventListener('visibilitychange', suspend);
+    return () => {
+      window.removeEventListener('blur', suspend);
+      window.removeEventListener('hp:app-locked', suspend);
+      document.removeEventListener('visibilitychange', suspend);
+      suspend();
+    };
+  }, [game]);
+
   const key = (event: React.KeyboardEvent) => {
     event.preventDefault();
     if (event.key === 'Escape' && event.shiftKey) {
@@ -992,11 +1012,22 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
     input({ action: event.type === 'keydown' ? 'keyDown' : 'keyUp', key: k });
   };
 
-  const tapVirtualKey = (k: string, down: boolean) => {
-    if (down) held.current.add(k);
-    else held.current.delete(k);
-    input({ action: down ? 'keyDown' : 'keyUp', key: k });
-  };
+  const virtualKey = (key: string) => ({
+    onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+      event.currentTarget.setPointerCapture(event.pointerId);
+      held.current.add(key);
+      input({ action: 'keyDown', key });
+    },
+    onLostPointerCapture: () => {
+      if (held.current.delete(key)) input({ action: 'keyUp', key });
+    },
+    onClick: (event: React.MouseEvent<HTMLButtonElement>) => {
+      if (event.detail === 0) {
+        input({ action: 'keyDown', key });
+        input({ action: 'keyUp', key });
+      }
+    },
+  });
 
   const exportSaves = async () => {
     try {
@@ -1026,13 +1057,19 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
 
   return (
     <section className="game-surface" aria-label={t('在线游戏画面')}>
+      <div className="game-canvas">
       {frame ? (
         <img
           ref={image}
           src={frame}
           alt={t('在线游戏实时画面')}
           tabIndex={0}
-          style={{ width: '100%', maxWidth: 960, touchAction: 'none', borderRadius: 12 }}
+          style={{ touchAction: 'none', borderRadius: 12 }}
+          onLoad={event => {
+            if (positioned.current) return;
+            positioned.current = true;
+            if (showPad) event.currentTarget.scrollIntoView({ block: 'start' });
+          }}
           onContextMenu={(e) => e.preventDefault()}
           onPointerDown={(e) => {
             e.currentTarget.focus();
@@ -1040,6 +1077,7 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
             input({ action: 'pointerDown', ...pointer(e) });
           }}
           onPointerUp={(e) => input({ action: 'pointerUp', ...pointer(e) })}
+          onPointerCancel={(e) => input({ action: 'pointerUp', ...pointer(e) })}
           onPointerMove={(e) => {
             if (performance.now() - lastPointer.current < 33) return;
             lastPointer.current = performance.now();
@@ -1059,32 +1097,28 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowUp', true)}
-              onPointerUp={() => tapVirtualKey('ArrowUp', false)}
+              {...virtualKey('ArrowUp')}
             >
               ↑
             </button>
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowLeft', true)}
-              onPointerUp={() => tapVirtualKey('ArrowLeft', false)}
+              {...virtualKey('ArrowLeft')}
             >
               ←
             </button>
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowRight', true)}
-              onPointerUp={() => tapVirtualKey('ArrowRight', false)}
+              {...virtualKey('ArrowRight')}
             >
               →
             </button>
             <span />
             <button
               type="button"
-              onPointerDown={() => tapVirtualKey('ArrowDown', true)}
-              onPointerUp={() => tapVirtualKey('ArrowDown', false)}
+              {...virtualKey('ArrowDown')}
             >
               ↓
             </button>
@@ -1105,8 +1139,7 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
                 key={k}
                 type="button"
                 className="chip"
-                onPointerDown={() => tapVirtualKey(k, true)}
-                onPointerUp={() => tapVirtualKey(k, false)}
+                {...virtualKey(k)}
               >
                 {label}
               </button>
@@ -1115,25 +1148,44 @@ function GameSurface({ game, onClose }: { game: GameView; onClose: () => void })
         </div>
       ) : null}
 
+      </div>
       <div className="action-row" style={{ marginTop: 12 }}>
-        <button type="button" className="chip" aria-pressed={showPad} onClick={() => setShowPad((v) => !v)}>
+        {document.fullscreenEnabled && <button type="button" className="chip" onClick={async event=>{
+          const surface=event.currentTarget.closest('.game-surface');
+          if(!surface)return;
+          release();
+          try {
+            if(document.fullscreenElement===surface)await document.exitFullscreen();
+            else await surface.requestFullscreen();
+          }catch{setError(t('全屏不可用'));}
+        }}>{t(full ? '退出全屏' : '全屏')}</button>}
+        <button type="button" className="chip" aria-pressed={showPad} onClick={() => {
+          release();
+          setShowPad((value) => !value);
+          if (!showPad) requestAnimationFrame(() => image.current?.scrollIntoView({ block: 'start' }));
+        }}>
           {t('虚拟手柄')}
         </button>
-        <button type="button" className="chip" onClick={() => void exportSaves()}>
-          {t('导出存档')}
-        </button>
-        <FilePicker
-          label={t('导入存档')}
-          accept="application/json,.json"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) void importSaves(f);
-            e.target.value = '';
-          }}
-        />
         <button ref={exit} className="chip danger-action" onClick={onClose}>
           {t('关闭游戏并保存本地状态')}
         </button>
+        <details className="game-saves">
+          <summary>{t('游戏存档')}</summary>
+          <div className="action-row">
+            <button type="button" className="chip" onClick={() => void exportSaves()}>
+              {t('导出存档')}
+            </button>
+            <FilePicker
+              label={t('导入存档')}
+              accept="application/json,.json"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void importSaves(f);
+                e.target.value = '';
+              }}
+            />
+          </div>
+        </details>
       </div>
 
       <details className="detail-secondary">
@@ -1366,9 +1418,7 @@ export function TavernLibraryPage() {
   };
 
   if(creating) return <>
-    <header className="page-header"><h1>{creating.kind==='character'?t('角色卡'):t('世界书')}</h1>
-    <button className="chip" onClick={()=>setCreating(undefined)}>{t('返回资源列表')}</button></header>
-    <TavernAssetEditor asset={creating} onSaved={value=>{setCreating(undefined);setSelected(value);result.retry();}}/>
+    <TavernAssetEditor asset={creating} onExit={() => setCreating(undefined)} onSaved={value=>{setCreating(undefined);setSelected(value);result.retry();}}/>
   </>;
   return (
     <>
@@ -1384,7 +1434,7 @@ export function TavernLibraryPage() {
             </button>
           ) : null}
           {!selected && !creating && <><button className="chip" onClick={()=>create('character')}>{t('新建')} · {t('角色卡')}</button><button className="chip" onClick={()=>create('lorebook')}>{t('新建')} · {t('世界书')}</button></>}
-          <FilePicker
+          {!selected && <FilePicker
             label={t('导入JSON或PNG')}
             accept="application/json,image/png,.json,.png"
             onChange={(e) => {
@@ -1392,7 +1442,7 @@ export function TavernLibraryPage() {
               if (file) void importFile(file);
               e.target.value = '';
             }}
-          />
+          />}
         </div>
       </header>
       {result.loading ? <p role="status">{t('正在读取资源库')}</p> : null}

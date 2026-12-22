@@ -29,10 +29,12 @@ export interface SessionOptions {
 
 export class SessionConfigError extends Error {
   readonly code: 'INVALID_SESSION_MODE' | 'INVALID_HOST' | 'INVALID_AUTH_TOKEN' | 'INVALID_ALLOWED_ORIGIN';
+  readonly detail?: string;
 
-  constructor(code: SessionConfigError['code']) {
-    super(code);
+  constructor(code: SessionConfigError['code'], detail?: string) {
+    super(detail ? `${code}: ${detail}` : code);
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -65,14 +67,17 @@ export function serverOrigin(value?: string): URL {
   // Check the raw authority too: URL normalizes dot segments and abbreviated IPv4 addresses.
   const authority = value?.match(/^https?:\/\/(\[[a-f\d:.]+\]|[^:/?#@\\\s%,*]+)(?::\d+)?\/?$/i);
   const url = URL.parse(value ?? '');
-  if (
-    !authority ||
-    !url ||
-    url.port === '0' ||
-    (isIPv4(url.hostname) && authority[1] !== url.hostname) ||
-    (url.protocol === 'http:' && !privateHost(url.hostname))
-  ) {
-    throw new SessionConfigError('INVALID_ALLOWED_ORIGIN');
+  if (!authority || !url || url.port === '0' || (isIPv4(url.hostname) && authority[1] !== url.hostname)) {
+    throw new SessionConfigError(
+      'INVALID_ALLOWED_ORIGIN',
+      'WEB_ALLOWED_ORIGIN must be a bare origin such as http://192.168.1.50:8787 or https://park.example.org (no path, query, or credentials).',
+    );
+  }
+  if (url.protocol === 'http:' && !privateHost(url.hostname)) {
+    throw new SessionConfigError(
+      'INVALID_ALLOWED_ORIGIN',
+      'HTTP WEB_ALLOWED_ORIGIN only accepts localhost or private IP addresses (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7). Leave it empty for direct LAN HTTP, or use https:// behind a reverse proxy for domains/hostnames.',
+    );
   }
   return url;
 }
@@ -182,7 +187,8 @@ export function installSessions(
   };
 
   app.addHook('onRequest', async (request, reply) => {
-    const path = request.url.split('?')[0]!;
+    // Use the router's matched template for every access decision, including public routes.
+    const path = request.routeOptions.url;
     let expected = external?.origin ?? configured;
     if (mode === 'server' && external?.protocol !== 'https:' && path !== '/health') {
       // Direct HTTP only. Never infer a public origin from Host or forwarding headers.
@@ -197,7 +203,7 @@ export function installSessions(
       }
       expected = direct.origin;
     }
-    if (!path.startsWith('/api/v1/')) return;
+    if (!path?.startsWith('/api/v1/')) return;
     if (request.headers['sec-fetch-site'] === 'cross-site') throw failure(403, 'ORIGIN_FORBIDDEN');
     if (mode === 'local') {
       let hostname: string;

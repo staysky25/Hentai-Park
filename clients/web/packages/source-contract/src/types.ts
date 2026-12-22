@@ -140,11 +140,10 @@ export interface ImageNetworkPermissions {
   origin?: string;
   domains?: string[];
 }
-export interface ImageDecrypt {
-  type: 'aes-cbc';
-  key: string;
-  iv: string;
-}
+export type ImageDecrypt =
+  | { type: 'aes-cbc'; key: string; iv: string }
+  | { type: 'xor'; key: string }
+  | { type: 'base-envelope' };
 export interface AccountField {
   key: string;
   label: string;
@@ -201,6 +200,8 @@ export interface PluginManifest {
   name: string;
   version: string;
   minAppVersion: string;
+  /** Exclusive upper bound for the app versions supported by this plugin. */
+  maxAppVersion?: string;
   apiVersion: number;
   type: PluginType;
   category: PluginCategory;

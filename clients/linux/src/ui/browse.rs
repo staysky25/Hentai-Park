@@ -19,6 +19,8 @@ pub(super) fn site(shell: Rc<Shell>, source: String, name: String) {
             page: p.clone(),
             manifest: Rc::new(m),
             feed: RefCell::new(feed),
+            filters: Default::default(),
+            loaded: Default::default(),
             explicit_search: false,
             loading_page: Cell::new(None),
             displayed: RefCell::new(Value::Null),
@@ -32,6 +34,8 @@ pub(super) fn site(shell: Rc<Shell>, source: String, name: String) {
             common: RefCell::new(json!({})),
             query: RefCell::new(String::new()),
             options: RefCell::new(json!({})),
+            jump: Cell::new(None),
+            jump_cursors: RefCell::default(),
             cursors: RefCell::new(vec![Value::Null]),
             out: column(6),
         });
@@ -103,6 +107,7 @@ pub(super) fn site(shell: Rc<Shell>, source: String, name: String) {
         }
         p.body.append(&actions);
         community::actions(&list, &actions);
+        list.add_filters();
         p.body.append(&list.out);
         list.resume_on_map();
         if !list.feed.borrow().is_empty() {
@@ -265,6 +270,8 @@ pub(super) fn read_mode(
 }
 
 struct Catalog {
+    filters: RefCell<(bool, bool, String, String)>,
+    loaded: RefCell<Vec<(Vec<Value>, Option<Value>)>>,
     explicit_search: bool,
     loading_page: Cell<Option<usize>>,
     displayed: RefCell<Value>,
@@ -282,13 +289,182 @@ struct Catalog {
     options: RefCell<Value>,
     preset: RefCell<Value>,
     common: RefCell<Value>,
+    jump: Cell<Option<usize>>,
+    jump_cursors: RefCell<Vec<Value>>,
     cursors: RefCell<Vec<Value>>,
     out: gtk::Box,
 }
 
 impl Catalog {
+    fn append_matches(self: &Rc<Self>, mut items: Vec<Value>, continuation: Option<Value>) -> bool {
+        let c = self;
+        let source = string(&c.manifest, "key");
+        let f = self.filters.borrow();
+        items.retain(|item| {
+            let media = rows(&item["media"]);
+            let preview = item["previewOnly"] == true
+                || (!media.is_empty() && media.iter().all(|m| m["previewOnly"] == true));
+            let matches = |key: &str, want: &str, allowed: &[&str]| {
+                want.is_empty()
+                    || want == "all"
+                    || want
+                        == item[key]
+                            .as_str()
+                            .filter(|value| allowed.contains(value))
+                            .unwrap_or("unknown")
+            };
+            (f.0 || !blocked(&c.shell, &source, item))
+                && !(f.1 && preview)
+                && matches("voiceMediaForm", &f.2, &["audioOnly", "videoOnly", "mixed"])
+                && matches(
+                    "voiceLanguageStatus",
+                    &f.3,
+                    &["chineseSpoken", "chineseSubtitled", "foreignOriginal"],
+                )
+        });
+        if items.is_empty() {
+            return false;
+        }
+        let list = list_layout(&c.manifest);
+        let (w, h) = c
+            .size
+            .get()
+            .unwrap_or_else(|| card_dimensions(&c.manifest, &items));
+        c.size.set(Some((w, h)));
+        let grid = c
+            .grid
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                short_video_button(&c.shell, &c.out, &c.manifest, &items, continuation);
+                let grid = card_grid(list);
+                c.out.append(&grid);
+                grid
+            })
+            .clone();
+        let covers = Covers::default();
+        for item in items {
+            grid.insert(
+                &build_work_card(&c.shell, &c.manifest, &item, w, h, list, &covers),
+                -1,
+            );
+        }
+        load_source_covers(
+            &c.shell.app,
+            &c.page.scope,
+            source,
+            covers,
+            Default::default(),
+        );
+
+        true
+    }
+    fn refilter(self: &Rc<Self>) {
+        self.grid.take();
+        clear(&self.out);
+        self.size.set(None);
+        for (items, next) in self.loaded.borrow().iter() {
+            self.append_matches(items.clone(), next.clone());
+        }
+        if self.grid.borrow().is_none() {
+            self.out.append(&label(&self.shell.tr("暂无内容")));
+        }
+    }
+    fn add_filters(self: &Rc<Self>) {
+        let bar = row(6);
+        let number = gtk::Entry::builder()
+            .width_chars(5)
+            .max_length(9)
+            .input_purpose(gtk::InputPurpose::Digits)
+            .placeholder_text(self.shell.tr("页码"))
+            .build();
+        let weak = Rc::downgrade(self);
+        let input = number.clone();
+        let go = button(&self.shell.tr("跳转指定页"), move || {
+            let Some(c) = weak.upgrade() else {
+                return;
+            };
+            let Some(target) = input.text().trim().parse::<usize>().ok().filter(|v| *v > 0) else {
+                input.grab_focus();
+                return;
+            };
+            if c.displayed.borrow().is_null() || c.loading_page.get().is_some() {
+                return;
+            }
+            c.jump.set(Some(target));
+            *c.jump_cursors.borrow_mut() = vec![Value::Null];
+            c.load(0);
+        });
+        bar.append(&number);
+        bar.append(&go);
+        for (preview, title) in [(false, "显示已屏蔽内容"), (true, "隐藏预览内容")] {
+            if preview && self.manifest["capabilities"]["previewContent"] != true {
+                continue;
+            }
+            let check = gtk::CheckButton::with_label(&self.shell.tr(title));
+            let c = Rc::downgrade(self);
+            check.connect_toggled(move |b| {
+                let Some(c) = c.upgrade() else { return };
+                if preview {
+                    c.filters.borrow_mut().1 = b.is_active();
+                } else {
+                    c.filters.borrow_mut().0 = b.is_active();
+                }
+                c.refilter();
+            });
+            bar.append(&check);
+        }
+        self.page.body.append(&bar);
+        if self.manifest["type"] == "voice" {
+            let bar = row(6);
+            for (language, options) in [
+                (
+                    false,
+                    [
+                        ("all", "全部类型"),
+                        ("audioOnly", "纯音频"),
+                        ("videoOnly", "带视频"),
+                        ("mixed", "音画混合"),
+                        ("unknown", "未标注"),
+                    ],
+                ),
+                (
+                    true,
+                    [
+                        ("all", "语言"),
+                        ("chineseSpoken", "中文配音"),
+                        ("chineseSubtitled", "中文字幕"),
+                        ("foreignOriginal", "外语原版"),
+                        ("unknown", "未标注"),
+                    ],
+                ),
+            ] {
+                let select = gtk::ComboBoxText::new();
+                for (key, label) in options {
+                    select.append(Some(key), &self.shell.tr(label));
+                }
+                select.set_active(Some(0));
+                let c = Rc::downgrade(self);
+                select.connect_changed(move |b| {
+                    let Some(c) = c.upgrade() else { return };
+                    let value = b.active_id().unwrap_or_default().to_string();
+                    if language {
+                        c.filters.borrow_mut().3 = value;
+                    } else {
+                        c.filters.borrow_mut().2 = value;
+                    }
+                    c.refilter();
+                });
+                bar.append(&select);
+            }
+            self.page.body.append(&bar);
+        }
+    }
+
     fn enter_feed(self: &Rc<Self>) {
+        self.jump.set(None);
+        *self.displayed.borrow_mut() = Value::Null;
         self.page.scope.cancel();
+        self.loaded.borrow_mut().clear();
         self.next.set(None);
         self.loading_page.set(None);
         clear(&self.footer);
@@ -322,6 +498,7 @@ impl Catalog {
         if self.shell.app.data_saving()
             || !self.shell.window.is_active()
             || !self.page.scroll.is_mapped()
+            || self.jump.get().is_some()
             || self.loading_page.get().is_some()
             || self.empty.get() >= 4
         {
@@ -337,20 +514,58 @@ impl Catalog {
         }
     }
     fn reload(self: &Rc<Self>) {
+        self.jump.set(None);
         *self.cursors.borrow_mut() = vec![Value::Null];
         self.load(0);
     }
+    fn add_cancel_jump(self: &Rc<Self>) {
+        if self.jump.get().is_none() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        self.footer.append(&button(&self.shell.tr("取消"), move || {
+            if let Some(c) = weak.upgrade() {
+                c.page.scope.cancel();
+                c.loading_page.set(None);
+                c.jump.set(None);
+                c.jump_cursors.borrow_mut().clear();
+                clear(&c.footer);
+                if let Some(index) = c.next.get() {
+                    c.add_next(index);
+                }
+            }
+        }));
+    }
+    fn add_next(self: &Rc<Self>, index: usize) {
+        let next = self.clone();
+        self.footer
+            .append(&button(&self.shell.tr("加载更多"), move || {
+                next.empty.set(0);
+                next.load(index);
+            }));
+    }
     fn load(self: &Rc<Self>, index: usize) {
         self.loading_page.set(Some(index));
-        self.next.set(None);
+        if self.jump.get().is_none() {
+            self.next.set(None);
+        }
         if index == 0 {
             self.page.scope.cancel();
         }
-        loading(&self.footer, &self.shell.app);
+        if self.loaded.borrow().is_empty() {
+            loading(&self.footer, &self.shell.app);
+        } else {
+            inline_loading(&self.footer, &self.shell.app);
+        }
+        self.add_cancel_jump();
         let query = self.query.borrow().clone();
         let key = string(&self.manifest, "key");
         let c = self.clone();
-        let cursor = self.cursors.borrow()[index].clone();
+        let cursor = if self.jump.get().is_some() {
+            self.jump_cursors.borrow()[index].clone()
+        } else {
+            self.cursors.borrow()[index].clone()
+        };
         let (method, args) = if query.is_empty() && !self.explicit_search {
             (
                 BrowseMethod::Feed,
@@ -363,7 +578,7 @@ impl Catalog {
             )
         };
         let same = self.displayed.borrow().eq(&args);
-        if index == 0 && !same {
+        if index == 0 && !same && self.jump.get().is_none() {
             clear(&self.out);
         }
         let next_args = args.clone();
@@ -390,20 +605,52 @@ impl Catalog {
                             clear(&c.out);
                             c.grid.take();
                             c.seen.borrow_mut().clear();
+                            c.loaded.borrow_mut().clear();
+                            c.next.set(None);
                         }
                         let retry = c.clone();
                         failure(&c.footer, &c.shell.app, e, move || retry.load(index));
+                        c.add_cancel_jump();
                         return;
                     }
                 };
-                if index == 0 {
+                if let Some(target) = c.jump.get().filter(|_| data["hasNext"] == true) {
+                    let cursor = data["cursor"].clone();
+                    if !cursor.is_null() && c.jump_cursors.borrow()[..=index].contains(&cursor) {
+                        let retry = c.clone();
+                        failure(
+                            &c.footer,
+                            &c.shell.app,
+                            "分页链接重复，请重试重新加载。",
+                            move || {
+                                *retry.jump_cursors.borrow_mut() = vec![Value::Null];
+                                retry.load(0);
+                            },
+                        );
+                        c.add_cancel_jump();
+                        return;
+                    }
+                    if index + 1 < target {
+                        c.jump_cursors.borrow_mut().truncate(index + 1);
+                        c.jump_cursors.borrow_mut().push(cursor);
+                        c.load(index + 1);
+                        return;
+                    }
+                }
+                let jumped = c.jump.take().is_some();
+                if jumped {
+                    *c.cursors.borrow_mut() = c.jump_cursors.take();
+                    c.next.set(None);
+                }
+                if index == 0 || jumped {
+                    c.loaded.borrow_mut().clear();
                     *c.displayed.borrow_mut() = next_args.clone();
                     c.seen.borrow_mut().clear();
                     c.empty.set(0);
                     c.size.set(None);
                     c.grid.take();
                     clear(&c.out);
-                    if !same {
+                    if !same || jumped {
                         c.page.scroll.vadjustment().set_value(0.);
                     }
                 }
@@ -425,11 +672,7 @@ impl Catalog {
                     c.cursors.borrow_mut().truncate(index + 1);
                     c.cursors.borrow_mut().push(next_cursor);
                     c.next.set(Some(index + 1));
-                    let next = c.clone();
-                    c.footer.append(&button(&c.shell.tr("加载更多"), move || {
-                        next.empty.set(0);
-                        next.load(index + 1);
-                    }));
+                    c.add_next(index + 1);
                 }
                 let mut items = rows(&data["items"]).to_vec();
                 items.extend(
@@ -440,50 +683,20 @@ impl Catalog {
                 let continuation = has_next.then(
                     || json!({"method":short_method,"args":next_args,"cursor":data["cursor"]}),
                 );
-                let source = string(&c.manifest, "key");
                 items.retain(|item| {
                     let id = string(item, "id");
-                    !id.is_empty()
-                        && !blocked(&c.shell, &source, item)
-                        && c.seen.borrow_mut().insert(id)
+                    !id.is_empty() && c.seen.borrow_mut().insert(id)
                 });
-                if items.is_empty() {
+                c.loaded
+                    .borrow_mut()
+                    .push((items.clone(), continuation.clone()));
+                if !c.append_matches(items, continuation) {
                     c.empty.set(c.empty.get().saturating_add(1));
-                    if !has_next && c.seen.borrow().is_empty() {
+                    if !has_next && c.grid.borrow().is_none() {
                         c.out.append(&label(&c.shell.tr("暂无内容")));
                     }
                 } else {
                     c.empty.set(0);
-                    let list = list_layout(&c.manifest);
-                    let (w, h) = c
-                        .size
-                        .get()
-                        .unwrap_or_else(|| card_dimensions(&c.manifest, &items));
-                    c.size.set(Some((w, h)));
-                    let grid = c
-                        .grid
-                        .borrow_mut()
-                        .get_or_insert_with(|| {
-                            short_video_button(&c.shell, &c.out, &c.manifest, &items, continuation);
-                            let grid = card_grid(list);
-                            c.out.append(&grid);
-                            grid
-                        })
-                        .clone();
-                    let covers = Covers::default();
-                    for item in items {
-                        grid.insert(
-                            &build_work_card(&c.shell, &c.manifest, &item, w, h, list, &covers),
-                            -1,
-                        );
-                    }
-                    load_source_covers(
-                        &c.shell.app,
-                        &c.page.scope,
-                        source,
-                        covers,
-                        Default::default(),
-                    );
                 }
                 c.out.clone().add_tick_callback(move |_, _| {
                     c.check_next();
@@ -570,15 +783,31 @@ pub(super) fn build_work_card(
     list: bool,
     covers: &Covers,
 ) -> gtk::Button {
+    work_card_with_title(shell, manifest, item, w, h, list, covers).0
+}
+
+pub(super) fn work_card_with_title(
+    shell: &Rc<Shell>,
+    manifest: &Rc<Value>,
+    item: &Value,
+    w: i32,
+    h: i32,
+    list: bool,
+    covers: &Covers,
+) -> (gtk::Button, gtk::Label) {
     let inner = if list { row(10) } else { column(6) };
     let cover = string(item, "cover");
     if !cover.is_empty() && !shell.app.data_saving() {
         let picture = gtk::Picture::new();
         picture.set_content_fit(gtk::ContentFit::Contain);
-        picture.set_size_request(if list { 68 } else { w }, if list { 84 } else { h });
         picture.set_can_shrink(true);
-        picture.add_css_class("park-cover");
-        inner.append(&picture);
+        // The decoded image's natural size must not change the FlowBox column count.
+        let frame = gtk::Overlay::new();
+        frame.set_size_request(if list { 68 } else { w }, if list { 84 } else { h });
+        frame.add_css_class("park-cover-frame");
+        frame.set_overflow(gtk::Overflow::Hidden);
+        frame.add_overlay(&picture);
+        inner.append(&frame);
         covers.borrow_mut().push_back((picture, cover, None));
     } else if !list {
         inner.append(&make_cover_placeholder(
@@ -590,7 +819,14 @@ pub(super) fn build_work_card(
     }
     let title = label(&string(item, "title"));
     title.set_lines(2);
-    title.set_max_width_chars(if list { 72 } else { w / 9 });
+    title.add_css_class("park-card-title");
+    title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    title.set_max_width_chars(if list { 72 } else { w / 10 });
+    if !list {
+        title.set_valign(gtk::Align::Start);
+        title.set_size_request(-1, 38);
+        title.set_yalign(0.0);
+    }
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     if manifest["category"] != "live" {
         inner.append(&title);
@@ -620,7 +856,7 @@ pub(super) fn build_work_card(
             }
         })),
     );
-    b
+    (b, title)
 }
 pub(super) fn cards(
     shell: Rc<Shell>,
@@ -795,6 +1031,7 @@ fn load_detail(shell: Rc<Shell>, page: Page, manifest: Rc<Value>, mut preview: V
             }
             item["contentDomain"] = manifest["category"].clone();
             let store = shell.app.store.clone();
+            let locale = shell.app.locale();
             let summary = item.to_string();
             let id = string(&item, "id");
             let private = shell.app.incognito() || manifest["metadataOnly"] == true;
@@ -808,13 +1045,26 @@ fn load_detail(shell: Rc<Shell>, page: Page, manifest: Rc<Value>, mut preview: V
                     .map_err(|_| "加载失败")?;
                     Ok((
                         favorite,
+                        store
+                            .installed_dictionary(site.clone(), locale.clone())
+                            .ok()
+                            .flatten()
+                            .and_then(|bytes| {
+                                park_ffi::SearchDictionary::new(bytes, site.clone(), locale).ok()
+                            }),
                         store.last_read_chapter(site, id).map_err(|_| "加载失败")?,
                     ))
                 },
                 move |result| match result {
-                    Ok((favorite, last)) => {
-                        render_detail(shell, page, manifest, Rc::new(item), favorite, last)
-                    }
+                    Ok((favorite, dictionary, last)) => render_detail(
+                        shell,
+                        page,
+                        manifest,
+                        Rc::new(item),
+                        favorite,
+                        dictionary,
+                        last,
+                    ),
                     Err(e) => {
                         clear(&page.body);
                         page.body.append(&label(&shell.tr(e)));
@@ -831,57 +1081,56 @@ fn render_detail(
     m: Rc<Value>,
     item: Rc<Value>,
     favorite: bool,
+    dictionary: Option<Arc<park_ffi::SearchDictionary>>,
     last: Option<String>,
 ) {
     clear(&page.body);
     let title = label(&string(&item, "title"));
-    title.add_css_class("title-1");
+    title.add_css_class("park-hero-title");
+    title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     title.set_selectable(true);
-    let header = row(14);
+    let header = row(20);
+    header.set_margin_bottom(8);
     let cover = string(&item, "cover");
     if !cover.is_empty() && !shell.app.data_saving() {
         let picture = gtk::Picture::new();
         picture.set_content_fit(gtk::ContentFit::Contain);
-        picture.set_size_request(156, 200);
-        header.append(&picture);
+        let frame = gtk::Overlay::new();
+        let (width, height) = card_dimensions(&m, std::slice::from_ref(item.as_ref()));
+        frame.set_size_request(width, height);
+        frame.set_valign(gtk::Align::Start);
+        frame.set_overflow(gtk::Overflow::Hidden);
+        frame.add_css_class("park-cover-frame");
+        frame.add_overlay(&picture);
+        header.append(&frame);
         load_multi_source_covers(
             &shell.app,
             &page.scope,
             vec![(string(&m, "key"), picture, cover)],
         );
     }
-    let info = column(6);
+    let info = column(10);
     info.set_hexpand(true);
     info.append(&title);
+    if let Some(subtitle) = item["subtitle"]
+        .as_str()
+        .filter(|v| !v.is_empty() && *v != title.text())
+    {
+        let text = dim_label(subtitle);
+        text.set_selectable(true);
+        info.append(&text);
+    }
     info.append(&dim_label(&string(&m, "name")));
     header.append(&info);
     page.body.append(&header);
-    for author in rows(&item["authors"]).iter().filter_map(Value::as_str) {
-        let link = &item["authorSearch"];
-        if let Some(url) = link["url"]
-            .as_str()
-            .filter(|_| rows(&item["authors"]).len() == 1)
-        {
-            let (s, p, source, url) = (
-                shell.clone(),
-                page.clone(),
-                string(&m, "key"),
-                url.to_owned(),
-            );
-            page.body.append(&button(author, move || {
-                open_site(s.clone(), p.clone(), source.clone(), url.clone())
-            }));
-        } else {
-            let action = if rows(&item["authors"]).len() == 1 {
-                link.clone()
-            } else {
-                Value::Null
-            };
-            term(&page.body, shell.clone(), m.clone(), author, action);
-        }
-    }
-    let actions = row(8);
-    page.body.append(&actions);
+    let actions = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
+        .column_spacing(6)
+        .row_spacing(6)
+        .halign(gtk::Align::Start)
+        .build();
+    info.append(&actions);
     let site = string(&m, "key");
     if m["metadataOnly"] != true {
         let value = Rc::new(Cell::new(favorite));
@@ -897,10 +1146,11 @@ fn render_detail(
             site.clone(),
             item.to_string(),
         );
+        let source_for_fav = site.clone();
         fav.connect_clicked(move |b| {
             let (store, site, summary, b, value, s) = (
                 store.clone(),
-                site.clone(),
+                source_for_fav.clone(),
                 summary.clone(),
                 b.clone(),
                 value.clone(),
@@ -928,6 +1178,77 @@ fn render_detail(
             );
         });
         actions.append(&fav);
+        if !shell.app.incognito() {
+            let (s, work, target) = (shell.clone(), item.clone(), site.clone());
+            actions.append(&button(&shell.tr("迁移到其他站点"), move || {
+                migrate(s.clone(), target.clone(), work.clone())
+            }));
+            for author in rows(&item["authors"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+            {
+                let (s, name, src, id) = (
+                    shell.clone(),
+                    author.to_owned(),
+                    site.clone(),
+                    string(&item, "id"),
+                );
+                let key = format!("{src}:{}", name.to_lowercase());
+                let uid = format!("{src}:{id}");
+                let toggle = gtk::Button::new();
+                let author_name = name.clone();
+                let update = s.clone();
+                let caption = move |blocked| {
+                    format!(
+                        "{} · {}",
+                        update.tr(if blocked {
+                            "取消屏蔽"
+                        } else {
+                            "屏蔽作者"
+                        }),
+                        author_name
+                    )
+                };
+                toggle.set_label(&caption(!s.app.pref("blockedAuthors")[&key].is_null()));
+                let scope = page.scope.clone();
+                toggle.connect_clicked(move |b| {
+                    let mut map = s.app.pref("blockedAuthors");
+                    if !map.is_object() {
+                        map = json!({})
+                    }
+                    let add = map[&key].is_null();
+                    if add {
+                        map[&key] = json!({"name":name,"works":[uid]})
+                    } else {
+                        map.as_object_mut().unwrap().remove(&key);
+                    }
+                    let (store, s, b, text) =
+                        (s.app.store.clone(), s.clone(), b.clone(), caption(add));
+                    let update = json!({"blockedAuthors":map}).to_string();
+                    b.set_sensitive(false);
+                    scope.run(
+                        move |_| {
+                            store
+                                .save_block_rules(update)
+                                .map_err(|_| "操作失败，请重试")
+                        },
+                        move |res| {
+                            b.set_sensitive(true);
+                            if res.is_ok() {
+                                s.app
+                                    .apply_preferences(vec![("blockedAuthors".into(), map)]);
+                                b.set_label(&text)
+                            } else {
+                                s.toast(&s.tr("操作失败，请重试"))
+                            }
+                        },
+                    );
+                });
+                actions.append(&toggle);
+            }
+        }
     }
     if m["capabilities"]["comments"] == true && item["commentsAvailable"] != false {
         let (s, site, id) = (shell.clone(), site.clone(), string(&item, "id"));
@@ -939,29 +1260,177 @@ fn render_detail(
     if !text.is_empty() {
         let l = label(&text);
         l.set_selectable(true);
-        page.body.append(&l);
+        l.set_max_width_chars(70);
+        l.set_halign(gtk::Align::Start);
+        l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        info.append(&l);
     }
-    let tags = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .min_children_per_line(1)
-        .max_children_per_line(18)
-        .build();
-    let add = |name: &str, action: Value| {
-        let chip = column(0);
-        term(&chip, shell.clone(), m.clone(), name, action);
-        tags.insert(&chip, -1);
-    };
-    for group in rows(&item["tags"]) {
-        if let Some(name) = group.as_str() {
-            add(name, Value::Null);
-        }
-        for tag in rows(&group["tags"]) {
-            if let Some(name) = tag["name"].as_str() {
-                add(name, tag.clone());
+    let tags = column(4);
+    let mut groups = Vec::new();
+    let authors = detail_flow();
+    for author in rows(&item["authors"]).iter().filter_map(Value::as_str) {
+        let link = &item["authorSearch"];
+        if let Some(url) = link["url"]
+            .as_str()
+            .filter(|_| rows(&item["authors"]).len() == 1)
+        {
+            let (s, p, source, url) = (
+                shell.clone(),
+                page.clone(),
+                string(&m, "key"),
+                url.to_owned(),
+            );
+            if item["mediaKind"] == "video" && !shell.app.incognito() {
+                let (s, source, url, name) =
+                    (s.clone(), source.clone(), url.clone(), author.to_owned());
+                page.body.append(&button(&s.tr("作者视频"), move || {
+                    author_lists::collect(s.clone(), source.clone(), url.clone(), name.clone())
+                }));
             }
+            let chip = button(author, move || {
+                open_site(s.clone(), p.clone(), source.clone(), url.clone())
+            });
+            chip.add_css_class("park-action-tag");
+            authors.insert(&chip, -1);
+        } else {
+            let action = if rows(&item["authors"]).len() == 1 {
+                link.clone()
+            } else {
+                Value::Null
+            };
+            let chip = column(0);
+            term(&chip, shell.clone(), m.clone(), author, action);
+            if let Some(button) = chip.first_child() {
+                button.add_css_class("park-action-tag");
+            }
+            authors.insert(&chip, -1);
         }
     }
-    if tags.first_child().is_some() {
+    if authors.first_child().is_some() {
+        groups.push((shell.tr("作者"), authors));
+    }
+    let mut candidates = Vec::new();
+    let flat = detail_flow();
+    let raw = if rows(&item["tagGroups"]).is_empty() {
+        &item["tags"]
+    } else {
+        &item["tagGroups"]
+    };
+    for group in rows(raw) {
+        let ns = string(group, "namespace");
+        let nested = group["tags"].is_array();
+        let flow = if nested { detail_flow() } else { flat.clone() };
+        let entries = if nested {
+            rows(&group["tags"])
+        } else {
+            std::slice::from_ref(group)
+        };
+        for tag in entries {
+            let Some(name) = tag.as_str().or_else(|| tag["name"].as_str()) else {
+                continue;
+            };
+            let mut text = dictionary
+                .as_ref()
+                .and_then(|d| d.translation(name.into(), ns.clone()))
+                .unwrap_or_else(|| name.to_owned());
+            if let Some(count) = tag["count"].as_u64() {
+                text.push_str(&format!("  {count}"));
+            }
+            let chip = column(0);
+            term(&chip, shell.clone(), m.clone(), name, tag.clone());
+            if let Some(button) = chip
+                .first_child()
+                .and_then(|c| c.downcast::<gtk::Button>().ok())
+            {
+                button.set_label(&text);
+                button.add_css_class("park-action-tag");
+                button.set_tooltip_text(Some(name));
+                let subscription = (m["capabilities"]["subscriptionUpdates"] == true
+                    && rows(&m["updateSubscriptions"]["dimensions"])
+                        .iter()
+                        .any(|d| d["key"] == "filter"))
+                .then(|| {
+                    (
+                        string(&m, "key"),
+                        json!({
+                            "keyword":tag["keyword"].as_str().unwrap_or(name),
+                            "filters":tag["filters"].as_object().cloned().unwrap_or_default()
+                        })
+                        .to_string(),
+                    )
+                });
+                tag_menu(&button, shell.clone(), &page.scope, name, &ns, subscription);
+            }
+            if let Some(term) = tag["searchTerm"].as_str().filter(|v| !v.is_empty()) {
+                let choice = gtk::ToggleButton::with_label(&text);
+                choice.add_css_class("park-action-tag");
+                candidates.push((term.to_owned(), tag["filters"].clone(), choice.clone()));
+                chip.append(&choice);
+            }
+            flow.insert(&chip, -1);
+        }
+        if nested && flow.first_child().is_some() {
+            let title = group["label"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&ns);
+            groups.push((
+                shell.tr(if title.is_empty() { "标签" } else { title }),
+                flow,
+            ));
+        }
+    }
+    if flat.first_child().is_some() {
+        groups.push((shell.tr("标签"), flat));
+    }
+    if !groups.is_empty() {
+        let list = column(4);
+        let probe = gtk::DrawingArea::new();
+        probe.set_content_height(1);
+        tags.append(&probe);
+        let mut layouts = Vec::new();
+        for (title, flow) in groups {
+            let line = row(4);
+            let heading = dim_label(&title);
+            heading.set_valign(gtk::Align::Start);
+            heading.set_margin_top(4);
+            heading.add_css_class("caption");
+            line.append(&heading);
+            line.append(&flow);
+            list.append(&line);
+            layouts.push((line, heading));
+        }
+        probe.connect_resize(move |_, width, _| {
+            let widest = layouts
+                .iter()
+                .map(|(_, l)| l.create_pango_layout(Some(&l.text())).pixel_size().0 + 12)
+                .max()
+                .unwrap_or(0)
+                .max(48);
+            let stacked = widest > width / 3;
+            for (line, heading) in &layouts {
+                line.set_orientation(if stacked {
+                    gtk::Orientation::Vertical
+                } else {
+                    gtk::Orientation::Horizontal
+                });
+                heading.set_width_request(if stacked { -1 } else { widest - 4 });
+            }
+        });
+        for (_, _, choice) in &candidates {
+            choice.set_visible(false);
+        }
+        if m["capabilities"]["search"] == true
+            && candidates
+                .iter()
+                .map(|e| &e.0)
+                .collect::<HashSet<_>>()
+                .len()
+                > 1
+        {
+            tag_selection(&tags, &list, shell.clone(), m.clone(), &item, candidates);
+        }
+        tags.append(&list);
         page.body.append(&tags);
     }
     if !rows(&item["thumbnails"]).is_empty() || m["capabilities"]["thumbnails"] == true {
@@ -1017,6 +1486,12 @@ fn render_detail(
                 _ => {}
             });
             start.set_hexpand(true);
+            if let Some(label) = start.child().and_then(|w| w.downcast::<gtk::Label>().ok()) {
+                label.set_xalign(0.0);
+                label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            }
+            start.add_css_class("flat");
+            line.add_css_class("park-site-row");
             line.append(&start);
             if m["category"] != "live" {
                 let (s, item, m, kind) = (shell.clone(), item.clone(), m.clone(), kind.clone());
@@ -1090,6 +1565,240 @@ pub(super) fn event(shell: Rc<Shell>, event: Value) {
     });
 }
 
+fn detail_flow() -> gtk::FlowBox {
+    gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .min_children_per_line(1)
+        .max_children_per_line(32)
+        .hexpand(true)
+        .column_spacing(4)
+        .row_spacing(4)
+        .css_classes(["park-tags"])
+        .build()
+}
+
+fn tag_menu(
+    target: &gtk::Button,
+    shell: Rc<Shell>,
+    scope: &Scope,
+    name: &str,
+    ns: &str,
+    subscription: Option<(String, String)>,
+) {
+    let (name, ns, scope) = (name.to_owned(), ns.to_owned(), scope.clone());
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(3);
+    gesture.connect_pressed(move |g, _, _, _| {
+        let Some(widget) = g.widget() else { return };
+        let pop = gtk::Popover::new();
+        pop.set_parent(&widget);
+        pop.connect_closed(|p| p.unparent());
+        let menu = column(4);
+        let (value, weak) = (name.clone(), pop.downgrade());
+        menu.append(&button(&shell.tr("复制"), move || {
+            widget.clipboard().set_text(&value);
+            if let Some(p) = weak.upgrade() {
+                p.popdown();
+            }
+        }));
+        let (s, p, text, weak) = (shell.clone(), scope.clone(), name.clone(), pop.downgrade());
+        menu.append(&button(&shell.tr("翻译"), move || {
+            if let Some(pop) = weak.upgrade() {
+                pop.popdown();
+            }
+            let (service, s, text) = (s.app.service.clone(), s.clone(), text.clone());
+            let locale = match s.app.locale().as_str() {
+                "zh-Hans" => "zh-CN",
+                "zh-Hant" => "zh-TW",
+                other => other,
+            }
+            .to_owned();
+            p.run(
+                move |r| {
+                    service
+                        .translate_text(text, locale, r)
+                        .map_err(source_error)
+                },
+                move |v| s.toast(&v.unwrap_or_else(|key| s.tr(key))),
+            );
+        }));
+        if let Some((source, target)) = subscription.clone() {
+            let (s, p, text, weak) = (shell.clone(), scope.clone(), name.clone(), pop.downgrade());
+            menu.append(&button(&shell.tr("订阅此标签更新"), move || {
+                if let Some(pop) = weak.upgrade() {
+                    pop.popdown();
+                }
+                let (service, store, s) = (s.app.service.clone(), s.app.store.clone(), s.clone());
+                let (source, target, text) = (source.clone(), target.clone(), text.clone());
+                p.run(
+                    move |r| {
+                        service
+                            .save_subscription(
+                                store,
+                                None,
+                                source,
+                                "filter".into(),
+                                target,
+                                text,
+                                r,
+                            )
+                            .map_err(source_error)
+                    },
+                    move |result| s.toast(&s.tr(result.err().unwrap_or("已添加更新订阅"))),
+                );
+            }));
+        }
+        let mut rules = vec![("屏蔽「{label}」", name.clone())];
+        if !ns.is_empty() {
+            rules.push(("仅屏蔽「{label}」", format!("{ns}:{name}")));
+        }
+        for (prompt, rule) in rules {
+            let (s, p, weak) = (shell.clone(), scope.clone(), pop.downgrade());
+            menu.append(&button(
+                &shell.tr(prompt).replace("{label}", &rule),
+                move || {
+                    if let Some(pop) = weak.upgrade() {
+                        pop.popdown();
+                    }
+                    let (store, value, s) = (s.app.store.clone(), rule.clone(), s.clone());
+                    let rule_for_message = rule.clone();
+                    p.run(
+                        move |_| store.add_blocked_tag(value).map_err(|_| "保存失败，请重试"),
+                        move |result| {
+                            let msg = match result {
+                                Ok(_) => s
+                                    .tr("已屏蔽「{label}」，列表中将隐藏带有该标签的作品")
+                                    .replace("{label}", &rule_for_message),
+                                Err(e) => s.tr(e),
+                            };
+                            show_toast(&s.window, &msg);
+                        },
+                    );
+                },
+            ));
+        }
+        pop.set_child(Some(&menu));
+        pop.popup();
+    });
+    target.add_controller(gesture);
+}
+
+fn tag_selection(
+    parent: &gtk::Box,
+    groups: &gtk::Box,
+    shell: Rc<Shell>,
+    manifest: Rc<Value>,
+    item: &Value,
+    choices: Vec<(String, Value, gtk::ToggleButton)>,
+) {
+    let tools = row(6);
+    let mode = gtk::ToggleButton::with_label(&shell.tr("多选标签"));
+    let submit = gtk::Button::with_label(&shell.tr("搜索"));
+    submit.add_css_class("suggested-action");
+    submit.set_visible(false);
+    tools.append(&mode);
+    tools.append(&submit);
+    parent.append(&tools);
+    let limit = item["tagSearchMaxTerms"].as_u64().unwrap_or(u64::MAX);
+    let length = item["tagSearchMaxLength"].as_u64().unwrap_or(u64::MAX);
+    let order = Rc::new(RefCell::new(Vec::<String>::new()));
+    let choices = Rc::new(choices);
+    let refresh = {
+        let (order, choices, submit, s) = (
+            order.clone(),
+            choices.clone(),
+            submit.clone(),
+            shell.clone(),
+        );
+        Rc::new(move || {
+            let selected = order.borrow();
+            submit.set_sensitive(selected.len() >= 2);
+            submit.set_label(
+                &s.tr("搜索（{count}）")
+                    .replace("{count}", &selected.len().to_string()),
+            );
+            let used =
+                selected.join(" ").encode_utf16().count() + usize::from(!selected.is_empty());
+            for (term, _, choice) in choices.iter() {
+                let on = selected.contains(term);
+                choice.set_active(on);
+                choice.set_sensitive(
+                    on || ((selected.len() as u64) < limit
+                        && (used + term.encode_utf16().count()) as u64 <= length),
+                );
+            }
+        })
+    };
+    for (term, _, choice) in choices.iter() {
+        let (term, order, update) = (term.clone(), order.clone(), Rc::downgrade(&refresh));
+        choice.connect_toggled(move |c| {
+            let Ok(mut order) = order.try_borrow_mut() else {
+                return;
+            };
+            if c.is_active() {
+                order.push(term.clone());
+            } else {
+                order.retain(|t| t != &term);
+            }
+            drop(order);
+            if let Some(update) = update.upgrade() {
+                update();
+            }
+        });
+    }
+    let (list, s, sequence, go) = (groups.clone(), shell.clone(), order.clone(), submit.clone());
+    mode.connect_toggled(move |m| {
+        let active = m.is_active();
+        sequence.borrow_mut().clear();
+        refresh();
+        go.set_visible(active);
+        m.set_label(&s.tr(if active { "取消" } else { "多选标签" }));
+        let mut line = list.first_child();
+        while let Some(row) = line {
+            let mut child = row.last_child().and_then(|flow| flow.first_child());
+            let mut visible = false;
+            while let Some(cell) = child {
+                if let Some(chip) = cell.first_child() {
+                    let toggle = chip
+                        .last_child()
+                        .and_then(|widget| widget.downcast::<gtk::ToggleButton>().ok());
+                    let show = !active || toggle.is_some();
+                    cell.set_visible(show);
+                    visible |= show;
+                    if let Some(toggle) = toggle {
+                        if let Some(normal) = toggle.prev_sibling() {
+                            normal.set_visible(!active);
+                        }
+                        toggle.set_visible(active);
+                    }
+                }
+                child = cell.next_sibling();
+            }
+            row.set_visible(visible);
+            line = row.next_sibling();
+        }
+    });
+    let mode = mode.downgrade();
+    submit.connect_clicked(move |_| {
+        let query = order.borrow().join(" ");
+        let filters = choices
+            .iter()
+            .find(|e| Some(&e.0) == order.borrow().first())
+            .map(|e| e.1.clone())
+            .unwrap_or_default();
+        if let Some(mode) = mode.upgrade() {
+            mode.set_active(false);
+        }
+        open_term(
+            shell.clone(),
+            manifest.clone(),
+            query.clone(),
+            query,
+            filters,
+        );
+    });
+}
+
 pub(super) fn term(
     target: &gtk::Box,
     shell: Rc<Shell>,
@@ -1109,33 +1818,53 @@ pub(super) fn term(
         .unwrap_or_else(|| json!({}));
     let name = name.to_owned();
     target.append(&button(&name.clone(), move || {
-        let page = shell.page(&name, false);
-        let out = column(6);
-        page.body.append(&out);
-        let list = Rc::new(Catalog {
-            shell: shell.clone(),
-            page,
-            manifest: manifest.clone(),
-            feed: RefCell::new(String::new()),
-            explicit_search: true,
-            loading_page: Cell::new(None),
-            displayed: RefCell::new(Value::Null),
-            footer: column(6),
-            next: Cell::new(None),
-            empty: Cell::new(0),
-            seen: RefCell::new(HashSet::new()),
-            size: Cell::new(None),
-            grid: RefCell::new(None),
-            preset: RefCell::new(Value::Null),
-            common: RefCell::new(json!({})),
-            query: RefCell::new(keyword.clone()),
-            options: RefCell::new(options.clone()),
-            cursors: RefCell::new(vec![Value::Null]),
-            out,
-        });
-        list.resume_on_map();
-        list.reload();
+        open_term(
+            shell.clone(),
+            manifest.clone(),
+            name.clone(),
+            keyword.clone(),
+            options.clone(),
+        );
     }));
+}
+
+fn open_term(shell: Rc<Shell>, manifest: Rc<Value>, name: String, keyword: String, options: Value) {
+    let options = if options.is_object() {
+        options
+    } else {
+        json!({})
+    };
+    let page = shell.page(&name, false);
+    let out = column(6);
+    let list = Rc::new(Catalog {
+        shell: shell.clone(),
+        page,
+        manifest: manifest.clone(),
+        feed: RefCell::new(String::new()),
+        filters: Default::default(),
+        loaded: Default::default(),
+        explicit_search: true,
+        loading_page: Cell::new(None),
+        displayed: RefCell::new(Value::Null),
+        footer: column(6),
+        next: Cell::new(None),
+        empty: Cell::new(0),
+        seen: RefCell::new(HashSet::new()),
+        size: Cell::new(None),
+        grid: RefCell::new(None),
+        preset: RefCell::new(Value::Null),
+        common: RefCell::new(json!({})),
+        query: RefCell::new(keyword.clone()),
+        options: RefCell::new(options.clone()),
+        jump: Cell::new(None),
+        jump_cursors: RefCell::default(),
+        cursors: RefCell::new(vec![Value::Null]),
+        out,
+    });
+    list.add_filters();
+    list.page.body.append(&list.out);
+    list.resume_on_map();
+    list.reload();
 }
 
 fn thumbnails(shell: Rc<Shell>, page: Page, manifest: Rc<Value>, work: Rc<Value>, number: u32) {
@@ -1249,4 +1978,103 @@ fn thumbnails(shell: Rc<Shell>, page: Page, manifest: Rc<Value>, work: Rc<Value>
     } else {
         show(Ok(json!({"thumbnails":work["thumbnails"]})));
     }
+}
+
+fn migrate(s: Rc<Shell>, target: String, work: Rc<Value>) {
+    let page = s.page(&s.tr("迁移选项"), false);
+    let store = s.app.store.clone();
+    page.body.append(&label(&format!(
+        "→ {} · {}",
+        target,
+        string(&work, "title")
+    )));
+    let categories = gtk::CheckButton::with_label(&s.tr("复制分类"));
+    let progress = gtk::CheckButton::with_label(&s.tr("阅读进度"));
+    let remove = gtk::CheckButton::with_label(&s.tr("取消收藏"));
+    categories.set_active(true);
+    progress.set_active(true);
+    page.body.append(&categories);
+    page.body.append(&progress);
+    page.body.append(&remove);
+    page.scope.clone().run(
+        move |_| store.library_works().map_err(|_| "加载失败"),
+        move |result| {
+            let Ok(items) = result else {
+                page.body.append(&label(&s.tr("加载失败")));
+                return;
+            };
+            let mut choices = items
+                .into_iter()
+                .filter(|v| v.favorite && v.source != target && v.media == work["mediaKind"])
+                .collect::<Vec<_>>();
+            choices.sort_by_key(|v| v.title != string(&work, "title"));
+            if choices.is_empty() {
+                page.body.append(&label(&s.tr("没有可迁移的目标站点")));
+                return;
+            }
+            for v in choices {
+                let (s, target, work, scope, c, p, d) = (
+                    s.clone(),
+                    target.clone(),
+                    work.clone(),
+                    page.scope.clone(),
+                    categories.clone(),
+                    progress.clone(),
+                    remove.clone(),
+                );
+                page.body.append(&button(
+                    &format!("{} · {}", v.source, v.title),
+                    move || {
+                        let (s, scope, src, id, title, to, data, cat, prog, del) = (
+                            s.clone(),
+                            scope.clone(),
+                            v.source.clone(),
+                            v.work_id.clone(),
+                            v.title.clone(),
+                            target.clone(),
+                            work.to_string(),
+                            c.is_active(),
+                            p.is_active(),
+                            d.is_active(),
+                        );
+                        let token = scope.token();
+                        let dest = string(&work, "title");
+                        glib::spawn_future_local(async move {
+                            let dialog = gtk::AlertDialog::builder()
+                                .message(format!("{src} · {title} → {to} · {dest}"))
+                                .buttons([s.tr("取消"), s.tr("迁移")])
+                                .cancel_button(0)
+                                .default_button(0)
+                                .build();
+                            if dialog.choose_future(Some(&s.window)).await != Ok(1)
+                                || !scope.current(&token)
+                                || s.app.incognito()
+                            {
+                                return;
+                            }
+                            let store = s.app.store.clone();
+                            scope.run(
+                                move |_| {
+                                    store
+                                        .migrate_favorite(src, id, to, data, cat, prog, del)
+                                        .map_err(|_| "操作失败，请重试")
+                                },
+                                move |result| match result {
+                                    Ok(removed) => {
+                                        s.pop();
+                                        s.toast(&s.tr(if del && !removed {
+                                            "已复制到新的站点；未匹配的进度保留在原收藏中"
+                                        } else {
+                                            "已保存"
+                                        }))
+                                    }
+                                    Err(e) => s.toast(&s.tr(e)),
+                                },
+                            );
+                        });
+                    },
+                ));
+            }
+        },
+    );
 }

@@ -114,6 +114,8 @@ Park.register({
 
 初次最多顯示 20 筆。`reverseSearchMore(continuation)` 依需要解析其餘候選，續載資料僅留在本次查詢的記憶體。瀏覽器上傳由 `reverseSearchResult(page)` 解析同一站點工作階段的結果；只允許已宣告網域、HTTPS 和 443 埠。插件不得保存上傳圖片、回應或憑證，也不得寫入日誌。
 
+Android 和 Windows 可在第二個參數傳入 `{batchSize: 20}`。每批回傳累計的 `{matches, continuation}`，保留既有順序，最後一批回傳完整陣列。沒有第二個參數時仍回傳完整陣列。服務提供的間接連結以 `indirect: true` 標示，不代表已確認出處。
+
 ```js
 return { browser: {
   url: 'https://example.org/',
@@ -210,24 +212,22 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 ### 網路
 
 - `network.mode: 'auto'`（預設）：先使用原生 HTTP；HTTPS 同源 GET / HEAD 且無請求體的請求遇到 Cloudflare、HTTP 403、429 或可恢復的連線錯誤時，自動重試一次瀏覽器請求。DNS、TLS、逾時、回應串流及一般 5xx 不啟動瀏覽器，避免增加延遲。目標必須屬於外掛宣告的網域，瀏覽器回退仍受同源與重新導向限制。
-- `network.mode: 'native'`: 強制使用原生 HTTP、持久化 Cookie 和使用者代理。偵測到 Cloudflare 時回傳 `CLOUDFLARE`，可在應用程式內重試；錯誤附有站內驗證位址時，可選擇「去確認」開啟頁面。
+- `network.mode: 'native'`: 強制使用原生 HTTP 和持久化 Cookie。原生端依目標位址遵循系統代理與略過規則，Web 端使用伺服器部署設定。偵測到 Cloudflare 時回傳 `CLOUDFLARE`，可在應用程式內重試；錯誤附有站內驗證位址時，可選擇「去確認」開啟頁面。
 
   文件可在宣告範圍內進行同協定、同連接埠導覽。未指定請求 `origin` 時，使用目標站點 URL 的 origin。回應保留最終 `url`。
 
   自動回退不適用於 `followRedirects: false`、`connectAddress` 或未分類的網路錯誤。瀏覽器對無請求體的 GET / HEAD 一般請求最多嘗試三次，驗證通過後最多額外重發一次；僅恢復連線故障或 HTTP 408、500、502、503、504；429 與逾時不重複請求。一次邏輯請求最多主動導航驗證一次，外層重試不重設次數。瀏覽器啟動、請求、文件讀取與釋放均有等待上限。含自訂 API 請求標頭的讀取使用真正的 `fetch()`，不以一般導航結果取代；重用 HTML 文件時保留錯誤狀態，`responseType: 'base64'` 傳回原始位元組的 base64。
 
+  同源公開 HTML 頁面可標註 `document: true`。Windows 在 `auto` 或 `browser` 模式下可用隔離的無指令碼文件讀取 HTTPS 443 文字 GET。請求不能包含自訂標頭、本文或指定連線位址，且須允許重新導向。其他宿主沿用原策略。此選項不授予額外網域或驗證後重讀權限。
+
 - `network.vpnHint: true`：在中國大陸可能需要 VPN 或代理的站點宣告它，等待超過 8 秒和失敗時提示「可能需要 VPN 或代理」。不要把所有錯誤都歸因於 VPN。
-- `network.confirmation: { selector, readySelector, requiredCookies, auto: { clickSelector, checkSelector?, birthDate? }, message }`: 網站年齡門宣告。`selector` 比對年齡彈窗，`auto.clickSelector` 比對彈窗內唯一的確認按鈕，`readySelector` 比對可存取內容，`requiredCookies` 列出確認後必須存在的 Cookie 名稱。使用者在應用程式入口確認成年後，隱藏瀏覽器才會模擬點擊，並檢查彈窗消失、內容出現、Cookie 寫入及導覽穩定。規則不完整、不符合或無法自動完成時可重試；錯誤提供站內驗證位址時，可選擇「去確認」，手動處理後按完成。確認頁仍受來源網域與 Cookie 分區限制，操作提示不會自動重播原操作。僅限年齡確認，不可用於登入、付款或回覆。
-
-`auto.birthDate` 可宣告 `{dateSelector}` 或 `{yearSelector, monthSelector, daySelector}`。只有本機已確認成年、日期欄位與按鈕唯一且位於同一個同源年齡表單、沒有其他可提交輸入時，框架才填入固定日期 1999-12-31 並提交；不符時不操作，不讀取真實生日。
-
-可選 `auto.checkSelector` 僅勾選年齡門內唯一的核取方塊。問答年齡門可宣告 `auto.questionnaire: {rowSelector, submitSelector, answers: [{question, answer}]}`；僅在應用已確認成年、每題及完整答案精確匹配、全部屬於同一表單且提交按鈕唯一時自動提交。未知或歧義題目不猜測、不提交；不填寫登入或其他表單。
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android 和 Windows 依據確認視窗、內容和必要 Cookie 判斷就緒。使用者確認成年後，隔離頁面可執行宣告的同源確認動作，仍可在原站手動操作。文件和網址穩定至少 500 毫秒後，僅允許重試一次原始唯讀請求。跨來源重新導向、工作階段失效或取消均禁止重試。
 - 網路異常附帶安全的 `diagnostics` 欄位 `host`、`transport`、`reason`，區分 TLS 證書、握手、DNS、連線和超時；自動日誌只記錄這幾個白名單欄位。`reason: 'TLS_HANDSHAKE_TERMINATED'` 僅表示原生 `HandshakeException.message` 恰好是 `Connection terminated during handshake`（握手完成前連線中斷，不是證書校驗失敗）；只有 HTTPS、無請求體的 GET / HEAD 遇到它時自動重試一次，其他錯誤都不重試。
 
 ### 圖片
 
 - `imageNetwork: { mode: 'browser', origin, domains }`：圖片域及子域獨立於站點 Cookie 權限，`origin` 可屬於站點域或圖片域。使用 HTTPS 443 和允許的標頭，當 origin 屬於站點宣告域時，同源圖片沿用瀏覽器站點工作階段，跨域請求不帶憑據；外部圖片域與影片請求始終省略憑據，允許授權圖片域之間的重新導向。保留單圖 20 MiB 上限、解密、格式檢查、解碼及站點分區快取；未宣告時使用原生傳輸。 瀏覽器重新導向的平台限制見媒體權限。
-- `imageDecrypt` 宣告 AES-CBC、UTF-8 金鑰與 IV，不維護網域名單。明文圖片直接通過，其他內容解密後必須通過圖片格式驗證才快取。
+- `imageDecrypt` 不維護網域名單，目前支援三種方式：固定 UTF-8 `key`/`iv` 的 AES-CBC（嚴格 PKCS#7 填充）、Base64 文字逐位元組循環 XOR（`type: 'xor'`，UTF-8 `key` 1–256 位元組），以及 `base:<key>:<mime>:<urlsafe-base64-ct>` 文字信封（`type: 'base-envelope'`，以 `SHA-256(<key>)` 作 AES-256-ECB/PKCS#7 金鑰）。明文圖片直接通過，其他內容解密後必須通過圖片格式驗證才快取。
 
 ```js
 imageDecrypt: {
@@ -417,9 +417,9 @@ WorkItem 的全部欄位，再加：
 - 多集影片在 `detail(id).chapters` 按播放順序返回 `[{ id, title }]`，每個 `id` 必須穩定，不能用畫質或臨時媒體 URL 代替。應用用同一個 ID 選集、記錄進度、下載和續播，並呼叫 `videos(id, episodeId)` 獲取該集資源。單集用 `singleChapterId`，沒有時用 `'_'`。
 - 省略 `format` 時按直鏈 MP4 播放和下載。HLS 必須返回 `format: 'hls'`，並宣告 `media` 許可權。
 - `type: 'video', category: 'live'` 表示公開直播，歸入三次元，首頁與域頁僅顯示圖片卡片。`videos()` 只返回當前公開房間的 HLS；私密、收費或離線房間不得偽造可播放結果。應用使用滾動清單，不恢復或儲存點播進度，也不提供下載。使用者明確開始錄製後，只儲存初始視窗之後的新片段，停止或退出應用即結束，重啟不續錄。錄製使用獨立媒體會話與背景工作，逐段驗證、解密並儲存完整本地清單；斷線重新解析，編碼邊界與長錄製可分卷，失敗保留已儲存內容。僅支援音視訊多工 MPEG-TS，不支援 MAP/fMP4、低延遲 PART、BYTERANGE 或 GAP。
-- 點播要求帶 `#EXT-X-ENDLIST` 的完整、連續 MPEG-TS 或 fMP4 清單；fMP4 僅支援媒體片段之前的單個 `#EXT-X-MAP` 初始化段，不支援初始化段切換或範圍讀取。初始化段和片段都經位址授權、內容驗證與本地重寫，離線播放和匯出必須保留初始化段。直播仍僅支援 MPEG-TS，允許滾動清單與 discontinuity。兩者支援 `METHOD=AES-128`、`KEYFORMAT=identity` 的 CBC/PKCS7 解密，金鑰恰好 16 位元組，媒體 IV 明確提供或由序號推導；加密初始化段須明確提供 IV。金鑰僅留在會話記憶體。不支援 SAMPLE-AES、其他 KEYFORMAT、BYTERANGE、GAP；點播另不支援 discontinuity。非標準的 `#EXT-X-TOKEN` 會被移除。
+- 點播要求帶 `#EXT-X-ENDLIST` 的完整 MPEG-TS 或 fMP4 清單；fMP4 僅支援媒體片段之前的單個 `#EXT-X-MAP` 初始化段，不支援初始化段切換或範圍讀取。初始化段和片段都經位址授權、內容驗證與本地重寫，離線播放和匯出必須保留初始化段。點播與直播皆支援 `#EXT-X-DISCONTINUITY`：原生端按 epoch 在 discontinuity 邊界重建轉封裝上下文與初始化段，直播每次重新整理獨立註冊並保留目前與上一視窗。兩者支援 `METHOD=AES-128`、`KEYFORMAT=identity` 的 CBC/PKCS7 解密，金鑰恰好 16 位元組，媒體 IV 明確提供或由序號推導；加密初始化段須明確提供 IV。金鑰僅留在會話記憶體。不支援 SAMPLE-AES、其他 KEYFORMAT、BYTERANGE、GAP。非標準的 `#EXT-X-TOKEN` 會被移除。
 - HLS 清單與 MPEG-TS 分段支援 PNG `roUd` 封裝（原始或 zlib 壓縮）；框架先解包再解析、驗證或解密，解包後仍受清單 2 MiB、分段 32 MiB 限制。插件繼續回傳 `format: 'hls'`，不需額外權限。
-- 播放時使用只繫結 `127.0.0.1` 的隨機埠和隨機令牌，透過有限 URL 登錄檔按需讀取已驗證的分段，關閉會話即取消請求。HLS 離線下載目前只支援 Android：逐段驗證並儲存 SHA-256，可恢復、可取消，MPEG-TS 最後由 Media3 封裝為 MP4，fMP4 依序儲存初始化段與片段，完整成品才進入離線庫。
+- 播放時使用只繫結 `127.0.0.1` 的隨機埠和隨機令牌，透過有限 URL 登錄檔按需讀取已驗證的分段，關閉會話即取消請求。原生離線下載逐段驗證並儲存 SHA-256，可恢復、可取消：單路 MPEG-TS 封裝為帶 `sidx` 索引的 fMP4 以支援隨機定位，若 `#EXT-X-DISCONTINUITY` 前後初始化參數不相容則改存已解密的本地 `.m3u8` 清單與分段；fMP4 依序儲存初始化段與片段，完整成品才進入離線庫。
 
 ### 小說：`textChapter`
 

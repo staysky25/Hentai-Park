@@ -1,6 +1,7 @@
 import { createContext, useEffect, useLayoutEffect, useRef, type MouseEvent, type ReactNode } from 'react';
 import type { WorkTag } from '@hentai-park/domain-model';
 import type { ApiWork, Source } from '../api.js';
+import { onScrollIntent } from '../native.js';
 
 export const AppNavigate = createContext<(to: string, replace?: boolean) => void>((to) => {
   window.location.assign(to);
@@ -16,6 +17,21 @@ export const CategoryCatalog = createContext<{
   error?: unknown;
   retry: () => void;
 }>({ names: {}, items: [], loading: true, retry: () => {} });
+
+export const settingsSectionTitles = {
+  appearance: '外观',
+  reading: '阅读',
+  shortVideo: '短视频',
+  shelf: '收藏与下载',
+  search: '搜索与翻译',
+  network: '网络',
+  privacy: '隐私与安全',
+  subscriptions: '订阅与通知',
+  filter: '内容过滤',
+  storage: '存储',
+  backup: '备份',
+  about: '关于',
+} as const;
 
 export type Route = { path: string; label: string; href?: string };
 export const routes: Route[] = [
@@ -115,47 +131,68 @@ export function KeepAliveView({
       return 0;
     }
   })());
-  const wasActive = useRef(active);
   const restoring = useRef(false);
 
   // Capture scrollY synchronously on user scroll while active — BEFORE display:none collapses the DOM to 0.
   useEffect(() => {
     if (!active || typeof window === 'undefined') return;
-    const onScroll = () => {
-      if (restoring.current) return;
-      savedScroll.current = window.scrollY;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
       if (storageKey && incognito === false) {
         try {
-          sessionStorage.setItem(`hp-scroll:${storageKey}`, String(window.scrollY));
+          sessionStorage.setItem(`hp-scroll:${storageKey}`, String(savedScroll.current));
         } catch {
           /* optional */
         }
       }
     };
+    const onScroll = () => {
+      if (restoring.current) return;
+      savedScroll.current = window.scrollY;
+      if (timer === undefined && storageKey && incognito === false) {
+        timer = setTimeout(flush, 200);
+      }
+    };
     window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      flush();
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('scroll', onScroll);
+    };
   }, [active, storageKey, incognito]);
 
   useLayoutEffect(() => {
-    if (!wasActive.current && active) {
-      const target = savedScroll.current;
-      restoring.current = true;
+    if (!active) return;
+    const target = savedScroll.current;
+    // Returning to a shelf can precede the async cards that give it its height.
+    // Keep the original target until it is reachable or the user takes over.
+    restoring.current = true;
+    const restore = () => {
+      if (!restoring.current) return;
       window.scrollTo({ top: target, behavior: 'auto' });
-      const raf = requestAnimationFrame(() => {
-        window.scrollTo({ top: target, behavior: 'auto' });
-        restoring.current = false;
-      });
-      wasActive.current = active;
-      return () => {
-        cancelAnimationFrame(raf);
-        restoring.current = false;
-      };
-    }
-    wasActive.current = active;
+      if (Math.abs(window.scrollY - target) < 1) finish();
+    };
+    const observer = new ResizeObserver(restore);
+    const finish = () => {
+      restoring.current = false;
+      observer.disconnect();
+      stopListening();
+      clearTimeout(timeout);
+    };
+    const stopListening = onScrollIntent(finish);
+    const timeout = setTimeout(finish, 3000);
+    observer.observe(document.body);
+    restore();
+    return finish;
   }, [active]);
 
   return (
-    <div hidden={!active} aria-hidden={!active || undefined} style={active ? undefined : { display: 'none' }}>
+    <div className="root-page" hidden={!active} aria-hidden={!active || undefined} style={active ? undefined : { display: 'none' }}>
       {children}
     </div>
   );

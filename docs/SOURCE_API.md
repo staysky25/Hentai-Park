@@ -72,6 +72,7 @@ Park.register({
   name: '我的站点',
   version: '0.0.1',
   minAppVersion: '0.9.2',     // 最低本体版本，三段数字；与官方清单一致
+  maxAppVersion: '0.19.0',    // 可选的排他上限；本体版本必须小于此值
   type: 'comic',              // comic | video | voice | novel | tavern | game | article：决定内容行为
   category: 'doujin',         // doujin | anime | aiDrama | jav | adult | asmr | shortvideo | recording | live | gallery | illustration | novel | tavern | game | other
   color: '#E5355F',           // 品牌色：站点头像与站点页
@@ -117,7 +118,9 @@ Park.register({
 
 输入为 `{base64, mimeType: 'image/png'}`，由应用在内存中解码、缩放、可选裁剪并重新编码，大小不超过 1,800,000 字节，不含原文件名或本机路径。用户点击搜索才上传到所选服务，换图、切换服务、取消与销毁会取消请求并丢弃旧结果。插件不得持久化图片或查询响应，也不得将其写入诊断日志。应用内的本机反搜历史按[数据保留规则](DEVELOPMENT.md#播放缓存与反搜历史)处理。
 
-返回最多 1000 条出处候选。应用首次最多解析和显示前 20 条；更多候选可按需提供 `{matches, continuation}`，其中 `matches` 是首批候选，`continuation` 仅保存在当前查询内存中。实现 `reverseSearchMore(continuation)` 后，用户点击“查看全部结果”才解析和返回完整候选。普通列表响应也会先显示前 20 条，展开时才转换剩余候选。上限是传输保护，不按分数筛选或静默截断；未知结构、无效字段及超限必须报错。
+返回最多 1000 条出处候选。应用首次最多解析和显示前 20 条；更多候选可按需提供 `{matches, continuation}`，其中 `matches` 是首批候选，`continuation` 仅保存在当前查询内存中。实现 `reverseSearchMore(continuation)` 后，用户主动展开时才解析其余候选。普通列表响应也会先显示前 20 条，展开时才转换剩余候选。上限是传输保护，不按分数筛选或静默截断；未知结构、无效字段及超限必须报错。
+
+Android 和 Windows 可传第二个参数 `{batchSize: 20}`。插件可按请求成本减少每批数量，按原顺序返回累计的 `{matches, continuation}`，保留已有候选的地址与关键词，更新续载数据。最后一批或未传第二个参数时返回完整数组。服务提供的候选跳转链接可标记 `indirect: true`，按原链接显示，最终出处未经确认。
 
 ```js
 [{ title: '作品名称', keyword: '用于继续搜索的作品名或番号',
@@ -258,25 +261,23 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 ### 网络
 
 - `network.mode: 'auto'`（默认）：先使用原生 HTTP；HTTPS 同源 GET / HEAD 且无请求体的请求遇到 Cloudflare、HTTP 403、429 或可恢复的连接错误时，自动重试一次浏览器请求。DNS、TLS、超时、响应流和普通 5xx 不触发浏览器回退，避免把不可恢复的故障放大为额外等待。目标必须属于源声明的域名，浏览器回退仍受同源和重定向限制。
-- `network.mode: 'native'`: 强制使用原生 HTTP、持久化 Cookie 和用户代理。检测到 Cloudflare 时返回 `CLOUDFLARE`，应用内提供重试；错误带有站内验证地址时，可通过“去确认”打开页面。
+- `network.mode: 'native'`: 强制使用原生 HTTP 和持久化 Cookie。原生端按目标地址跟随系统代理及绕过规则，Web 端使用服务端部署配置。检测到 Cloudflare 时返回 `CLOUDFLARE`，应用内提供重试；错误带有站内验证地址时，可通过“去确认”打开页面。
 
   文档可在声明范围内进行同协议、同端口导航。未显式传入请求 `origin` 时，共享运行时使用目标站点 URL 的 origin。响应 `url` 保留最终地址。
 
   自动回退不用于 `followRedirects: false`、`connectAddress` 或未分类的网络错误。浏览器对无请求体的 GET / HEAD，以及显式声明 `readOnly: true` 的文本 POST 查询最多尝试三次，验证通过后至多额外重发一次；仅恢复连接故障或 HTTP 408、500、502、503、504；429 和超时不重复请求。一次逻辑请求最多主动导航验证一次，外层重试不重置次数。浏览器启动、请求、文档读取和释放均有等待上限。带自定义 API 请求头的读取通过真实 `fetch()` 执行，不用普通导航结果替代；复用 HTML 文档时保留其错误状态，`responseType: 'base64'` 返回原始字节的 base64。
 
+  同源公开 HTML 页面可标注 `document: true`。Windows 在 `auto` 或 `browser` 模式下可用隔离的无脚本文档读取 HTTPS 443 文本 GET。请求不能带自定义头、请求体或指定连接地址，且需允许重定向。其他宿主沿用原策略。该选项不授予额外域名或验证后重读权限。
+
 - `network.vpnHint: true`：在中国大陆可能需要 VPN 或代理的站点声明它，等待超过 8 秒和失败时提示“可能需要 VPN 或代理”。不要把所有错误都归因于 VPN。
-- `network.confirmation: { selector, readySelector, requiredCookies, auto: { clickSelector, checkSelector?, birthDate? }, message }`: 站点年龄门声明。`selector` 匹配年龄弹窗，`auto.clickSelector` 匹配弹窗内唯一的确认按钮，`readySelector` 匹配可访问内容，`requiredCookies` 列出确认后必须存在的 Cookie 名。只有用户已在应用入口确认成年，隐藏浏览器才会模拟点击；随后检查弹窗消失、内容出现、Cookie 写入及导航稳定。规则不完整、不匹配或未自动完成时可重试；错误提供站内验证地址时可选择“去确认”，在页面中手动处理后点击完成。确认页仍受源域名及 Cookie 分区限制，操作提示不会自动重放原操作。仅声明年龄确认，不可用于登录、付费或回复等操作。
-
-`auto.birthDate` 可声明 `{dateSelector}` 或 `{yearSelector, monthSelector, daySelector}`。仅当本机已确认成年、日期字段和按钮唯一且位于同一个同源年龄表单、没有其他可提交输入时，框架填写固定日期 1999-12-31 并提交；不匹配时不操作，不读取真实生日。
-
-可选 `auto.checkSelector` 只勾选年龄门内唯一的复选框。需要问答的年龄门可声明 `auto.questionnaire: {rowSelector, submitSelector, answers: [{question, answer}]}`；仅当应用已确认成年、题目和完整答案逐项精确匹配、整组题目属于同一表单且提交按钮唯一时自动提交，未知或歧义题目不猜测、不提交。不填写登录或其他表单。
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android 和 Windows 根据声明的确认层、正文和必要 Cookie 判断就绪。用户确认成年后，框架可在隔离页面内执行声明的同源确认动作，仍需交互时提供原站页面。文档和地址稳定至少 500 毫秒后，仅允许原始只读请求恢复一次。跨源跳转、会话失效或取消均不授权重读。
 - 网络异常附带安全的 `diagnostics` 字段 `host`、`transport`、`reason`，区分 TLS 证书、握手、DNS、连接和超时。框架在调用失败时自动记录站点、方法名、错误代码、HTTP 状态和这些字段；错误消息只有在属于插件 `i18n` 或应用文案键时才以模板形式记录，占位符的值不进日志。`reason: 'TLS_HANDSHAKE_TERMINATED'` 仅表示原生 `HandshakeException.message` 恰好是 `Connection terminated during handshake`（握手完成前连接中断，不是证书校验失败）；原生无请求体的 GET / HEAD，以及源显式声明 `readOnly: true` 的文本 POST 查询，在临时连接故障、连接/响应超时、握手中断或 HTTP 502/503/504 时最多重试两次，等待 300/600 毫秒；证书错误、认证失败、取消和普通写操作不重试。`readOnly` 只能用于已确认无副作用的查询，不能用于登录、评分、回复、上传或下载计数接口；它不改变浏览器回退及重定向限制。
 
 ### 图片
 
 - 封面与图片地址只要求是公网 HTTPS（拒绝 IP、端口、用户信息、localhost 与 `.local`）。CDN 会更换主机，插件不要按图片主机名过滤封面，也不要因为封面缺失或无效丢弃作品，返回 `cover: ''` 即可；作品 ID 与详情链接仍按站点 `domains` 严格校验。为兼容旧版应用，可用 `Park.url.parse(url.href, base, [url.hostname])` 校验任意公网 HTTPS 地址（先用 `new URL()` 规范化，保留空格等需编码的字符）。
 - `imageNetwork: { mode: 'browser', origin, domains }`：图片域（含子域）独立于站点 Cookie 权限，`origin` 可属于站点域或图片域。使用 HTTPS 443 和允许的请求头，当 origin 属于站点声明域时，同源图片复用浏览器站点会话，跨域请求不携带凭据；外部图片域和视频请求始终省略凭据，允许授权图片域之间的重定向。保留单图 20 MiB 上限、解密、格式检查、解码和站点分区缓存；未声明时使用原生图片传输。 浏览器重定向的平台限制见“媒体权限”。声明后应用仍先尝试原生请求，失败（含返回非图片内容）再走浏览器，并在本次运行内按站点与主机记住可用方式；不在 `domains` 内的图片主机直接使用原生请求，因此浏览器来源页或图片主机变化不会让全部封面失效。
-- **加密图片**：声明 `imageDecrypt`，框架在格式检查和缓存之前解密，解密策略参与缓存身份，失败结果不缓存。当前支持 AES-CBC 与严格 PKCS#7 填充，`key`、`iv` 按 UTF-8 编码；框架按内容格式区分明文图片与密文，不声明图片 CDN 名单。
+- **加密图片**：声明 `imageDecrypt`，框架在格式检查和缓存之前解密，解密策略参与缓存身份，失败结果不缓存。当前支持三种方式：固定 UTF-8 `key`/`iv` 的 AES-CBC（严格 PKCS#7 填充）、Base64 文本逐字节循环 XOR（`type: 'xor'`，UTF-8 `key` 1–256 字节），以及 `base:<key>:<mime>:<urlsafe-base64-ct>` 文本信封（`type: 'base-envelope'`，以 `SHA-256(<key>)` 作 AES-256-ECB/PKCS#7 密钥，明文按内容格式嗅探）。框架按内容格式区分明文图片与密文，不声明图片 CDN 名单。
 
 ```js
 imageDecrypt: {
@@ -284,6 +285,10 @@ imageDecrypt: {
   key: '0123456789abcdef', // UTF-8 字节长度 16、24 或 32
   iv: '0123456789abcdef',  // UTF-8 字节长度 16
 },
+// 或
+imageDecrypt: { type: 'xor', key: 'site-key' },
+// 或
+imageDecrypt: { type: 'base-envelope' },
 ```
 
 明文图片直接验证与解码；非图片内容按声明解密，结果仍必须通过图片格式检查。CDN 更换主机不需要调整解密配置。
@@ -302,7 +307,7 @@ media: { mode: 'native', origin: 'https://example.com', domains: ['media.example
 
 - `media.mode` 为 `'native'` 或 `'browser'`。`media.origin` 必须属于插件声明的站点，使用 HTTPS 默认端口 443，不含用户凭据、查询或片段。
 - 所有实现 `videos()` 的插件都必须声明 `media`。播放媒体使用 `scope: session`，不声明固定 CDN `domains`；框架按本次接口返回的确切 URL、清单及逐跳重定向授权公网 HTTPS 资源。播放格式通过 `format` 声明，不要求地址包含文件扩展名。浏览器媒体同样支持会话授权，文档导航仍与媒体资源分离；不支持逐跳拦截的平台不会隐式跟随浏览器重定向。
-- MP4 必须声明 `media.mode: 'native'`。播放器通过独立的本地流式会话访问远端文件，使用应用内代理并支持 `GET`、`HEAD` 和单段 `Range`；已下载的区间保存在本次播放会话的临时文件中（单会话上限 1 GiB），往回拖动直接读取，关闭播放即删除。每次重定向须经过当前会话授权，关闭播放会话会终止上游请求。HLS 点播分段同样在会话内落盘缓存。`media.mode: 'browser'` 用于 HLS。
+- MP4 必须声明 `media.mode: 'native'`。播放器通过独立的本地流式会话访问远端文件，原生端按目标地址跟随系统代理及绕过规则，Web 端使用服务端部署配置，支持 `GET`、`HEAD` 和单段 `Range`；已下载的区间保存在本次播放会话的临时文件中（单会话上限 1 GiB），往回拖动直接读取，关闭播放即删除。每次重定向须经过当前会话授权，关闭播放会话会终止上游请求。HLS 点播分段同样在会话内落盘缓存。`media.mode: 'browser'` 用于 HLS。
 - `'native'`：使用独立、无凭据的客户端，不读写站点 Cookie、Authorization 或代理认证，每次重定向前先校验目标。只允许 `Referer`、`Origin`、`Accept`、`Accept-Language`；前两者须属于声明的站点域（含语言子域），`Origin` 只能包含来源 origin。
 - `media.referrerDomains` 可选，仅限原生视频媒体，最多 16 个有效公网域名（含子域）。它仅为 `Referer` 增加允许的来源，作为上述站点域限制的明确例外；不扩大 `Origin`、媒体地址、文档导航或 Cookie 权限，不允许用于 `imageNetwork` 或浏览器媒体。
 - 原生会话媒体可通过 `media.requestHeaders` 声明专用请求头，例如 `{'x-cdn-auth': {scope: 'playback-origin'}}`。最多 8 个小写 `x-` 请求头；值由当次 `videos().headers` 提供，每值最多 4096 字符且不得包含换行。请求头绑定本次媒体 URL 的 origin，仅发送给当前会话已授权的同源资源，不按文件后缀过滤，也不维护 CDN 名单；跨源跳转不携带专用凭据。
@@ -485,9 +490,9 @@ WorkItem 的全部字段，再加：
 - 首选源无法打开时，应用依次尝试其余返回的源。同名同清晰度（`label` 与 `quality` 相同）的多个 HLS 地址视为同一线路的镜像（如原站给出的备用 CDN），按顺序取第一个可解析的，清晰度列表中只显示一次；单个线路不可达不会让整个 `videos()` 失败。
 - HLS 主清单（`#EXT-X-STREAM-INF`）先由应用展开成各路分段清单，按 `RESOLUTION` 得到真实清晰度。返回主清单时 `quality` 表示期望清晰度：默认选不高于它的最高实际清晰度，没有符合项时选最高档。每路可以是音视频复用的 MPEG-TS 或 fMP4，也可以通过 `#EXT-X-MEDIA:TYPE=AUDIO` 引用独立音轨：应用为每个清晰度选出该分组的默认音轨（`DEFAULT=YES` 优先，其次 `AUTOSELECT=YES`，否则第一条；默认音轨没有 `URI` 时视为已混入视频），播放时在本地生成只含所选视频与该音轨的主清单，音轨清单、初始化段与分段和视频一样经会话授权与本地注册表读取。字幕（`SUBTITLES`、`CLOSED-CAPTIONS`）、`#EXT-X-SESSION-DATA` 与 `#EXT-X-I-FRAME-STREAM-INF` 预览轨道被忽略，从不请求；带 `URI` 的独立 `VIDEO` 分组、其他带地址的主清单标签和未通过静态域名或会话授权的地址一律拒绝。独立音轨的清晰度目前只能在线播放，离线下载与直播录制会提示暂不支持。单路清单无法确定分辨率时提供 `label: '原画'`，不要把期望画质当成真实分辨率。 主清单省略 `RESOLUTION` 时必须提供有效 `BANDWIDTH`，应用保留各码率并显示 kbps，默认选择最高码率，不把码率当作分辨率。
 - `type: 'video', category: 'live'` 表示公开直播，归入三次元，主页和域页仅展示图片卡片。实现 `videos()` 返回当前公开房间的 HLS 地址；私密、收费或下线房间不得返回伪造可播结果。应用为直播启用滚动清单播放，不恢复或保存点播进度，也不提供下载。录制由用户显式开始，只保存初始直播窗口之后的新分片，用户停止或应用退出后结束，重启不续录。录制复用独立媒体会话与后台任务，逐段验证、解密并保存本地完整清单；断线重新解析媒体，编码边界与长录制可分卷，失败保留已提交内容。支持音视频复用的 MPEG-TS 和带单个 MAP 初始化段的 fMP4，fMP4 录制保留初始化段，窗口间初始化段变化时分卷；不支持低延迟 PART、BYTERANGE 或 GAP。
-- 点播要求带 `#EXT-X-ENDLIST` 的完整、连续 MPEG-TS 或 fMP4 清单；fMP4 只支持媒体分片之前的单个 `#EXT-X-MAP` 初始化段，不支持单个清单内初始化段切换或范围读取。初始化段与媒体分片都经过地址授权、内容校验及本地重写，离线播放与导出必须保留初始化段。直播允许滚动清单及 discontinuity，每次刷新独立注册并保留当前及上一窗口的初始化段与分片。两者支持 `METHOD=AES-128`、`KEYFORMAT=identity` 的 CBC/PKCS7 解密，密钥恰好 16 字节，媒体 IV 显式提供或由序号推导；加密初始化段必须显式提供 IV。密钥仅留在会话内存。不支持 SAMPLE-AES、其他 KEYFORMAT、BYTERANGE、GAP；点播另不支持 discontinuity。非标准的 `#EXT-X-TOKEN` 会被移除。
+- 点播要求带 `#EXT-X-ENDLIST` 的完整 MPEG-TS 或 fMP4 清单；fMP4 只支持媒体分片之前的单个 `#EXT-X-MAP` 初始化段，不支持单个清单内初始化段切换或范围读取。初始化段与媒体分片都经过地址授权、内容校验及本地重写，离线播放与导出必须保留初始化段。点播与直播均允许 `#EXT-X-DISCONTINUITY`：原生端按 epoch 为每个 discontinuity 分段重建转封装上下文和初始化段，直播每次刷新独立注册并保留当前及上一窗口的初始化段与分片。两者支持 `METHOD=AES-128`、`KEYFORMAT=identity` 的 CBC/PKCS7 解密，密钥恰好 16 字节，媒体 IV 显式提供或由序号推导；加密初始化段必须显式提供 IV。密钥仅留在会话内存。不支持 SAMPLE-AES、其他 KEYFORMAT、BYTERANGE、GAP。非标准的 `#EXT-X-TOKEN` 会被移除。
 - HLS 清单和 MPEG-TS 分段支持 PNG `roUd` 封装（原始或 zlib 压缩）；框架先解包再解析、校验或解密，解包后仍遵守清单 2 MiB、分段 32 MiB 的限制。插件继续返回 `format: 'hls'`，无需额外权限。
-- 播放时使用只绑定 `127.0.0.1` 的随机端口和随机令牌，通过有限 URL 注册表按需读取已验证的分段，关闭会话即取消请求。HLS 离线下载目前只支持 Android：逐段验证并保存 SHA-256，可恢复、可取消，MPEG-TS 最后由 Media3 封装为 MP4，fMP4 按顺序保存初始化段与媒体分片，完整成品才进入离线库。
+- 播放时使用只绑定 `127.0.0.1` 的随机端口和随机令牌，通过有限 URL 注册表按需读取已验证的分段，关闭会话即取消请求。原生离线下载逐段验证并保存 SHA-256，可恢复、可取消：单路 MPEG-TS 封装为带 `sidx` 分片索引的 fMP4 以支持随机定位，若 `#EXT-X-DISCONTINUITY` 前后初始化参数不兼容则改为保存已解密的本地 `.m3u8` 清单与分片；fMP4 按顺序保存初始化段与媒体分片，完整成品才进入离线库。
 
 ### 应用内网页视频：`webVideo`
 
@@ -766,8 +771,8 @@ async ranking(board, { page = 1, offset = 0, cursor, options = {} }) {
 
 ### 版本与更新规则
 
-- 插件必须声明 `minAppVersion`（如 `0.9.1`），表示最低本体版本；官方清单与脚本声明必须一致。当前协议为 `apiVersion: 2`。官方更新与手动 URL 安装均在替换旧插件前校验，不满足要求时保留旧插件。发布器不允许缺失、格式错误或不一致的声明。
-- 自动提示分别显示可直接更新的插件数量，以及按最低本体版本分组的受限插件数量。只有兼容的插件参与安装。
+- 插件必须声明 `minAppVersion`（如 `0.9.1`），也可声明排他的 `maxAppVersion`。本体版本必须满足 `minAppVersion <= appVersion < maxAppVersion`，上限缺失表示没有上限。官方清单与脚本声明必须一致。当前协议为 `apiVersion: 2`。官方更新与手动 URL 安装均在替换旧插件前校验，不满足要求时保留旧插件。发布器不允许缺失、格式错误或 `maxAppVersion <= minAppVersion` 的声明。
+- 自动提示分别显示可直接更新的插件数量，以及按版本范围受限的插件数量。只有兼容的插件参与安装，已安装但超出范围的插件保留数据并暂停运行。
 - 本体与插件更新均可选择“不再提醒”，只忽略当前提示中的版本，重启后保留；后续新版本重新提示，手动检查不受影响。
 
 - 版本必须是三段、点分隔、无前导零的非负整数（如 `0.0.1`），逐段按数字比较；不接受缺段、多段或预发布后缀。

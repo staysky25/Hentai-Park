@@ -1,3 +1,4 @@
+import { MediaSurface } from '../media-surface.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { mediaUrl, type MediaTokenRequest } from '../api.js';
 import { CoverImage } from '../cover-image.js';
@@ -8,11 +9,9 @@ import { useBackDismissable } from '../native.js';
 
 export type LightboxMediaItem = {
   id: string;
-  type: 'image' | 'video';
-  authorization: MediaTokenRequest;
   format?: string;
   caption?: string;
-};
+} & ({ type: 'image' | 'video'; authorization: MediaTokenRequest } | { type: 'image'; url: string });
 
 function LightboxVideo({ authorization, format }: { authorization: MediaTokenRequest; format?: string }) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -57,7 +56,7 @@ function LightboxVideo({ authorization, format }: { authorization: MediaTokenReq
           </button>
         </div>
       ) : null}
-      <video ref={videoRef} controls autoPlay playsInline preload="metadata" aria-label={t('视频播放器')} />
+      <MediaSurface><video ref={videoRef} controls autoPlay playsInline preload="metadata" aria-label={t('视频播放器')} /></MediaSurface>
     </div>
   );
 }
@@ -132,6 +131,8 @@ export function MediaLightboxModal({
       aria-label={title || t('图片预览')}
       onClose={onClose}
       onKeyDown={(e) => {
+        if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+          (e.target instanceof Element && e.target.closest('.media-surface,input,select,textarea'))) return;
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
           step(-1);
@@ -211,7 +212,10 @@ export function MediaLightboxModal({
         onPointerUp={() => {
           dragRef.current = null;
         }}
+        onTouchCancel={() => { swipeRef.current = null; pinchRef.current = null; }}
         onTouchStart={(e) => {
+          swipeRef.current = null;
+          if (e.target instanceof Element && e.target.closest('.media-surface')) return;
           if (e.touches.length === 2 && current.type === 'image') {
             const dx = e.touches[0]!.clientX - e.touches[1]!.clientX;
             const dy = e.touches[0]!.clientY - e.touches[1]!.clientY;
@@ -254,7 +258,9 @@ export function MediaLightboxModal({
               : undefined
           }
         >
-          {current.type === 'image' ? (
+          {'url' in current ? (
+            <img key={current.id} src={current.url} alt={current.caption ?? title ?? t('图片预览')} />
+          ) : current.type === 'image' ? (
             <CoverImage
               key={current.id}
               authorization={current.authorization}

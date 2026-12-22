@@ -15,6 +15,7 @@ import { Cookie, CookieJar } from 'tough-cookie';
 import {
   // 旧插件提交的私有状态进入宿主缓存前移除已停用的字段。
   stripRetiredFields,
+  compareVersions,
   operationCapability,
   toAbortError,
   toPluginError,
@@ -417,9 +418,11 @@ export async function fetchPinnedResource(
             resHeaders.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
           }
           const status = res.statusCode ?? 502;
+          const emptyBody = options.method === 'HEAD' || [204, 205, 304].includes(status);
+          if (emptyBody) res.resume();
           done(
             new Response(
-              options.method === 'HEAD' || [204, 205, 304].includes(status)
+              emptyBody
                 ? null
                 : (Readable.toWeb(res) as ReadableStream<Uint8Array>),
               { status, headers: resHeaders },
@@ -590,10 +593,13 @@ export class NetworkBroker {
             });
 
       if (sourceTarget && this.jar) {
-        for (const cookie of response.headers.getSetCookie()) {
-          await this.jar.setCookie(cookie, target.href, { ignoreError: true });
+        const setCookies = response.headers.getSetCookie();
+        if (setCookies.length > 0) {
+          for (const cookie of setCookies) {
+            await this.jar.setCookie(cookie, target.href, { ignoreError: true });
+          }
+          await this.persistCookies?.();
         }
-        await this.persistCookies?.();
       }
 
       if (REDIRECT_STATUSES.has(response.status) && req.followRedirects !== false) {
@@ -1077,7 +1083,10 @@ export class SourceHost {
         const initial = await this.browserCookies(manifest.key);
         const result = await this.browserExecutor.request({ source: manifest.key, manifest, request, cookies: initial });
         if (request.signal?.aborted) throw runnerError(toAbortError(request.signal));
-        if (result.cookies) await this.syncBrowserCookies(manifest, state, result.cookies, initial, request.signal);
+        if (result.cookies && result.status >= 200 && result.status < 300) {
+          await validateNetworkUrl(result.url, manifest.domains);
+          await this.syncBrowserCookies(manifest, state, result.cookies, initial, request.signal);
+        }
         return { status: result.status, headers: result.headers, body: result.body, url: result.url };
       },
     };
@@ -1449,7 +1458,7 @@ export class SourceHost {
 
   constructor(
     private readonly runnerPath: string,
-    private readonly appVersion = '0.14.8',
+    private readonly appVersion = '0.18.0',
     private readonly options: SourceHostOptions = {},
   ) {
     this.browserExecutor = options.browserExecutor;
@@ -1474,8 +1483,8 @@ export class SourceHost {
   loadManifest(input: unknown): PluginManifest {
     validateManifest(input);
     const m = input as PluginManifest;
-    if (!compatible(this.appVersion, m.minAppVersion)) {
-      throw new HostError('INCOMPATIBLE', 'plugin requires newer app');
+    if (!compatible(this.appVersion, m.minAppVersion, m.maxAppVersion)) {
+      throw new HostError('INCOMPATIBLE', 'plugin is incompatible with this app version');
     }
     return m;
   }
@@ -1637,6 +1646,19 @@ export class SourceHost {
     return action;
   }
 
+  assertInstallOrigin(source: string, origin?: SourceRegistryRecord['origin']) {
+    const previous = this.registry.get(source);
+    if (!previous) return;
+    // Bundled and legacy official packages have no origin metadata.
+    const old = previous.origin;
+    if ((!old || old.official === true) && (!origin || origin.official === true)) return;
+    if (old && origin && !old.official && !origin.official) {
+      if (old.repository && old.repository === origin.repository) return;
+      if (!old.repository && !origin.repository && old.url && old.url === origin.url) return;
+    }
+    throw new HostError('BLOCKED', 'source ownership change requires uninstall');
+  }
+
   async install(
     source: string,
     packagePath: string,
@@ -1660,6 +1682,7 @@ export class SourceHost {
   ) {
     const m = this.loadManifest(manifestInput);
     if (m.key !== source) throw new HostError('INVALID_MANIFEST', 'source key mismatch');
+    this.assertInstallOrigin(source, origin);
     if (!expectedSha256 || !/^[a-f0-9]{64}$/.test(expectedSha256)) {
       throw new HostError('INVALID_MANIFEST', 'trusted checksum required');
     }
@@ -1693,12 +1716,12 @@ export class SourceHost {
         sha256: digest,
         enabled: previous ? previous.enabled : true,
         updatedAt: new Date().toISOString(),
+        ...(origin ? { origin: structuredClone(origin) } : {}),
       },
     });
     await this.journal.flush();
     try {
       await this.dispose(source);
-      if (origin) record.next!.origin = structuredClone(origin);
       this.registry.upsert(record.next!);
       await this.registry.flush();
       this.index.add({
@@ -1725,10 +1748,13 @@ export class SourceHost {
    * Uninstall a plugin (custom or withdrawn official plugin): cleans up runtime, browser session,
    * registry entry, and source private state/cookies while preserving user library, history, and downloads.
    */
-  async uninstall(source: string) {
+  async uninstall(source: string, expectedSha256?: string) {
     const action = this.mutation.then(async () => {
       const existing = this.registry.get(source);
       if (!existing) throw new HostError('NOT_FOUND', 'source not installed');
+      if (expectedSha256 !== undefined && existing.sha256 !== expectedSha256) {
+        throw new HostError('CONFLICT', 'source changed');
+      }
       await this.dispose(source);
       this.registry.remove(source);
       await this.registry.flush();
@@ -1827,6 +1853,7 @@ export class SourceHost {
           r.manifest.imageNetwork?.mode === 'browser' &&
           imageOrigin?.origin === target.origin &&
           hostAllowed(imageOrigin.hostname, r.manifest.domains);
+        const initial = imageSession ? await this.browserCookies(source) : [];
         const result = await this.browserExecutor.request({
           source,
           manifest: r.manifest,
@@ -1838,18 +1865,19 @@ export class SourceHost {
             signal: options.signal,
             mode: 'browser',
           },
-          cookies: imageSession ? await this.browserCookies(source) : [],
+          cookies: initial,
           resource: true,
           image: options.image === true,
           session: resource?.session === true,
         });
-        if (imageSession && result.cookies) {
-          await this.syncBrowserCookies(r.manifest, await this.privateState(source), result.cookies);
-        }
+        if (options.signal?.aborted) throw runnerError(toAbortError(options.signal));
         await validateNetworkUrl(result.url, resource?.session || options.image ? undefined : domains);
         const bytes = Buffer.from(result.body, 'base64');
         if (options.image && result.status >= 200 && result.status < 300 && options.method !== 'HEAD') {
           const decoded = decodeImage(bytes, r.manifest.imageDecrypt);
+          if (imageSession && result.cookies && new URL(result.url).origin === imageOrigin?.origin) {
+            await this.syncBrowserCookies(r.manifest, await this.privateState(source), result.cookies, initial, options.signal);
+          }
           this.browserImageRoutes.add(routeKey);
           const outHeaders = new Headers(result.headers);
           outHeaders.set('content-type', decoded.mime);
@@ -2551,14 +2579,9 @@ export class SourceHost {
   }
 }
 
-function compatible(actual: string, required: string) {
-  const a = actual.split(/[.-]/).slice(0, 3).map(Number);
-  const r = required.split(/[.-]/).slice(0, 3).map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (a[i]! > r[i]!) return true;
-    if (a[i]! < r[i]!) return false;
-  }
-  return true;
+function compatible(actual: string, required: string, maximum?: string) {
+  return compareVersions(actual, required) >= 0 &&
+    (maximum === undefined || compareVersions(actual, maximum) < 0);
 }
 
 export const isCompatibleVersion = compatible;

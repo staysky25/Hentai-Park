@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyState, SegmentedTabs, StatusMessage, confirmAction } from '@hentai-park/design-system';
 import { workIdentityKey } from '@hentai-park/domain-model';
 import { allPages, api, historyScopeKey, request, type ApiWork, type LibraryEntry } from '../api.js';
@@ -95,6 +95,8 @@ export function LibraryPage({
 
   const data = state.data;
 
+  const emptyShelf = view === 'favorites' && data?.library.length === 0;
+  const emptyHistory = historyMode && data?.history.length === 0 && !historyCategories;
   const params = new URLSearchParams(window.location.search);
   const display = params.get('display') ?? String(p[view === 'history' || view === 'continue' ? 'historyDisplay' : 'libraryDisplay']);
   const sort = params.get('sort') ?? (historyMode ? 'read' : String(p.librarySort));
@@ -114,65 +116,130 @@ export function LibraryPage({
     return (view === 'history' || view === 'continue' ? '/history' : '/library') + (next.size ? '?' + next.toString() : '');
   };
 
-  const byKey = new Map((data?.works ?? []).map((work) => [workIdentityKey({ source: work.source, id: work.workId }), work]));
-  const matches = (item: { source: string; workId: string; workTitle?: string | null }) =>
-    !filter ||
-    [item.source, item.workId, item.workTitle ?? byKey.get(workIdentityKey({ source: item.source, id: item.workId }))?.title ?? '']
-      .join(' ')
-      .toLocaleLowerCase()
-      .includes(filter.toLocaleLowerCase());
+  const byKey = useMemo(
+    () => new Map((data?.works ?? []).map((work) => [workIdentityKey({ source: work.source, id: work.workId }), work])),
+    [data?.works],
+  );
+  const historyByWorkKey = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof data>['history']>();
+    for (const row of data?.history ?? []) {
+      const key = workIdentityKey({ source: row.source, id: row.workId });
+      const list = map.get(key);
+      if (list) list.push(row);
+      else map.set(key, [row]);
+    }
+    return map;
+  }, [data?.history]);
+  const completedDownloadWorkKeys = useMemo(() => {
+    const set = new Set<string>();
+    if (!p.libraryFilterDownloaded) return set;
+    for (const row of Object.values(shared.downloads)) {
+      if (row.status !== 'completed') continue;
+      try {
+        const parts = JSON.parse(row.key.replace(/^download:/, ''));
+        if (typeof parts[0] === 'string' && typeof parts[1] === 'string') {
+          set.add(workIdentityKey({ source: parts[0], id: parts[1] }));
+        }
+      } catch {
+        /* Ignore malformed download keys */
+      }
+    }
+    return set;
+  }, [shared.downloads, p.libraryFilterDownloaded]);
 
+  const lowerFilter = filter.toLocaleLowerCase();
+  const matches = useCallback(
+    (item: { source: string; workId: string; workTitle?: string | null }) =>
+      !lowerFilter ||
+      [item.source, item.workId, item.workTitle ?? byKey.get(workIdentityKey({ source: item.source, id: item.workId }))?.title ?? '']
+        .join(' ')
+        .toLocaleLowerCase()
+        .includes(lowerFilter),
+    [lowerFilter, byKey],
+  );
   const sourceFilter = Array.isArray(p.libraryFilterSources) ? (p.libraryFilterSources as string[]) : [];
-  const extraMatch = (item: { source: string; workId: string }) => {
-    const work = byKey.get(workIdentityKey({ source: item.source, id: item.workId }));
-    const hist = (data?.history ?? []).filter((row) => row.source === item.source && row.workId === item.workId);
-    return (
-      (!sourceFilter.length || sourceFilter.includes(item.source)) &&
-      (p.libraryFilterKind === 'all' || work?.mediaKind === p.libraryFilterKind) &&
-      (!p.libraryFilterDownloaded ||
-        Object.values(shared.downloads).some((row) => identityMatches(row.key, item.source, item.workId) && row.status === 'completed')) &&
-      (!p.libraryFilterUnread ||
-        (work?.unreadCount != null ? work.unreadCount > 0 : !hist.length || hist.some((row) => row.readState !== 'read')))
-    );
-  };
+  const sourceFilterSet = useMemo(() => (sourceFilter.length ? new Set(sourceFilter) : undefined), [p.libraryFilterSources]);
 
-  const sortValue = (item: LibraryEntry) => {
-    const work = byKey.get(workIdentityKey({ source: item.source, id: item.workId }));
-    return sort === 'title'
-      ? work?.title ?? item.workId
-      : sort === 'read'
-        ? (data?.history ?? []).find((row) => row.source === item.source && row.workId === item.workId)?.updatedAt ?? ''
-        : sort === 'updated'
-          ? work?.contentUpdatedAt ?? item.updatedAt
-          : item.favoritedAt ?? item.updatedAt;
-  };
+  const allRows = useMemo(() => {
+    if (historyMode) return [];
+    const extraMatch = (item: { source: string; workId: string }) => {
+      const key = workIdentityKey({ source: item.source, id: item.workId });
+      const work = byKey.get(key);
+      const hist = historyByWorkKey.get(key) ?? [];
+      return (
+        (!sourceFilterSet || sourceFilterSet.has(item.source)) &&
+        (p.libraryFilterKind === 'all' || work?.mediaKind === p.libraryFilterKind) &&
+        (!p.libraryFilterDownloaded || completedDownloadWorkKeys.has(key)) &&
+        (!p.libraryFilterUnread ||
+          (work?.unreadCount != null ? work.unreadCount > 0 : !hist.length || hist.some((row) => row.readState !== 'read')))
+      );
+    };
+    const sortValue = (item: LibraryEntry) => {
+      const key = workIdentityKey({ source: item.source, id: item.workId });
+      const work = byKey.get(key);
+      return sort === 'title'
+        ? work?.title ?? item.workId
+        : sort === 'read'
+          ? historyByWorkKey.get(key)?.[0]?.updatedAt ?? ''
+          : sort === 'updated'
+            ? work?.contentUpdatedAt ?? item.updatedAt
+            : item.favoritedAt ?? item.updatedAt;
+    };
+    return (data?.library ?? [])
+      .filter((item) => item.favorite && (!category || item.categoryIds.includes(category)))
+      .filter(matches)
+      .filter(extraMatch)
+      .filter((item) => view !== 'recent' || Boolean(byKey.get(workIdentityKey({ source: item.source, id: item.workId }))?.contentUpdatedAt))
+      .sort((a, b) => (ascending ? 1 : -1) * sortValue(a).localeCompare(sortValue(b)));
+  }, [
+    historyMode,
+    data?.library,
+    category,
+    matches,
+    byKey,
+    historyByWorkKey,
+    sourceFilterSet,
+    p.libraryFilterKind,
+    p.libraryFilterDownloaded,
+    completedDownloadWorkKeys,
+    p.libraryFilterUnread,
+    view,
+    sort,
+    ascending,
+  ]);
 
-  const allRows = (data?.library ?? [])
-    .filter((item) => item.favorite && (!category || item.categoryIds.includes(category)))
-    .filter(matches)
-    .filter(extraMatch)
-    .filter((item) => view !== 'recent' || Boolean(byKey.get(workIdentityKey({ source: item.source, id: item.workId }))?.contentUpdatedAt))
-    .sort((a, b) => (ascending ? 1 : -1) * sortValue(a).localeCompare(sortValue(b)));
+  const rows = useMemo(() => allRows.slice((page - 1) * pageSize, page * pageSize), [allRows, page, pageSize]);
+  const works = useMemo(
+    () =>
+      rows
+        .map((item) => byKey.get(workIdentityKey({ source: item.source, id: item.workId })))
+        .filter((item): item is ApiWork => Boolean(item)),
+    [rows, byKey],
+  );
+  const unavailable = useMemo(
+    () => rows.filter((item) => !byKey.has(workIdentityKey({ source: item.source, id: item.workId }))),
+    [rows, byKey],
+  );
+  const categories = useMemo(
+    () => [...new Set((data?.library ?? []).flatMap((item) => item.categoryIds))].sort(),
+    [data?.library],
+  );
 
-  const rows = allRows.slice((page - 1) * pageSize, page * pageSize);
-  const works = rows
-    .map((item) => byKey.get(workIdentityKey({ source: item.source, id: item.workId })))
-    .filter((item): item is ApiWork => Boolean(item));
-  const unavailable = rows.filter((item) => !byKey.has(workIdentityKey({ source: item.source, id: item.workId })));
-  const categories = [...new Set((data?.library ?? []).flatMap((item) => item.categoryIds))].sort();
-
-  const history = (data?.history ?? [])
-    .filter((item) => !historySource || item.source === historySource)
-    .filter(matches)
-    .filter((item) => view !== 'continue' || (item.readState !== 'read' && (item.pageCount == null || item.page == null || item.page + 1 < item.pageCount)))
-    .sort((a, b) =>
-      sort === 'title'
-        ? (a.workTitle ?? byKey.get(workIdentityKey({ source: a.source, id: a.workId }))?.title ?? a.workId).localeCompare(
-            b.workTitle ?? byKey.get(workIdentityKey({ source: b.source, id: b.workId }))?.title ?? b.workId,
-            'zh-CN',
-          )
-        : (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''),
-    );
+  const history = useMemo(() => {
+    if (!historyMode) return [];
+    return (data?.history ?? [])
+      .filter((item) => !historySource || item.source === historySource)
+      .filter(matches)
+      .filter((item) => view !== 'continue' || (item.readState !== 'read' && (item.pageCount == null || item.page == null || item.page + 1 < item.pageCount)))
+      .sort((a, b) =>
+        sort === 'title'
+          ? (a.workTitle ?? byKey.get(workIdentityKey({ source: a.source, id: a.workId }))?.title ?? a.workId).localeCompare(
+              b.workTitle ?? byKey.get(workIdentityKey({ source: b.source, id: b.workId }))?.title ?? b.workId,
+              'zh-CN',
+            )
+          : (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''),
+      );
+  }, [historyMode, data?.history, historySource, matches, byKey, view, sort]);
 
   const total = historyMode ? history.length : view === 'recent' ? updatesFeed.data?.items.length ?? 0 : allRows.length;
 
@@ -330,13 +397,25 @@ export function LibraryPage({
         </div>
       ) : null}
 
-      {!historyMode && <AuthorShelf/>}
-      {!historyMode && <details className="browse-tools">
-        <summary>{t('分类与历史管理')}</summary>
-        <LibraryManagement />
-      </details>}
+      {emptyShelf && (
+        <>
+          <EmptyState title={t('暂无收藏')} detail={t('可在作品详情中收藏或编辑分类。')} />
+          <a className="primary-link" href="/discover" onClick={(event) => navigateClick(event, navigate, '/discover')}>
+            {t('发现')}
+          </a>
+        </>
+      )}
+      {!historyMode && (
+        <div className="shelf-management">
+          <AuthorShelf />
+          <details className="browse-tools">
+            <summary>{t('分类与历史管理')}</summary>
+            <LibraryManagement />
+          </details>
+        </div>
+      )}
 
-      {!historyMode ? (
+      {(!emptyShelf || !!updatesFeed.data?.items.length) && !historyMode ? (
         <div className="action-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
           <SegmentedTabs
             ariaLabel={t('书架视图')}
@@ -351,7 +430,7 @@ export function LibraryPage({
             {checking ? t('取消') : t('检查收藏更新')}
           </button>
         </div>
-      ) : (
+      ) : historyMode && !emptyHistory && (
         <label className="history-mode-switch">
           <input
             type="checkbox"
@@ -363,104 +442,106 @@ export function LibraryPage({
       )}
       {checkMessage ? <p role="status">{checkMessage}</p> : null}
 
-      <div className="history-toolbar">
-        <div className="history-primary-filters">
-          <label>
-            {t(historyMode ? '搜索' : '查找收藏')}
-            <input value={filter} onChange={(event) => navigate(url({ q: event.target.value, page: '' }))} />
-          </label>
-          {historyMode && <label>
-            {t('内容范围')}
-            <select value={historyCategories ?? 'all'} onChange={(event) => navigate(url({
-              categories: event.target.value === 'all' ? '' : event.target.value, source: '', page: '',
-            }))}>
-              <option value="all">{t('全部')}</option>
-              {historyCategories !== undefined && !domainOrder.some(key => key === historyCategories) &&
-                <option value={historyCategories}>{historyCategories.split(',').map(key => t(categoryLabels[key] ?? key)).join(' / ') || t('没有结果')}</option>}
-              {domainOrder.map(key => <option key={key} value={key}>{t(categoryLabels[key] ?? key)}</option>)}
-            </select>
-          </label>}
-          {historyMode && <label>
-            {t('筛选站点')}
-            <select value={historySource} onChange={(event) => navigate(url({ source: event.target.value, page: '' }))}>
-              <option value="">{t('全部站点')}</option>
-              {[...new Set([historySource, ...(data?.history ?? []).map((entry) => entry.source)].filter(Boolean))].sort().map((source) =>
-                <option key={source} value={source}>{sourceNames[source] ?? source}</option>)}
-            </select>
-          </label>}
-          <label>
-            {t('排序')}
-            <select
-              aria-label={t(historyMode ? '排序' : '收藏排序')}
-              value={sort}
-              onChange={(event) => {
-                const value = event.target.value;
-                if (historyMode) navigate(url({ sort: value, page: '' }));
-                else void prefs.save({ librarySort: value }).then(() => navigate(url({ sort: value, page: '' })));
-              }}
-            >
-              {!historyMode && <option value="added">{t('收藏时间')}</option>}
-              <option value="read">{t('阅读时间')}</option>
-              {!historyMode && <option value="updated">{t('最近更新')}</option>}
-              <option value="title">{t('标题')}</option>
-            </select>
-          </label>
-          <label>
-            {t('视图')}
-            <select
-              aria-label={t(historyMode ? '历史视图' : '收藏视图')}
-              value={display}
-              onChange={(event) => {
-                const value = event.target.value;
-                void prefs
-                  .save({ [historyMode ? 'historyDisplay' : 'libraryDisplay']: value })
-                  .then(() => navigate(url({ display: value })));
-              }}
-            >
-              <option value="grid">{t('网格')}</option>
-              <option value="list">{t('列表')}</option>
-            </select>
-          </label>
-        </div>
-        {!historyMode && <details className="history-advanced">
-          <summary>{t('筛选与显示')}</summary>
-          <div className="history-advanced-fields">
-            <PreferenceFields
-              keys={['librarySortAsc', 'libraryFilterKind', 'libraryFilterDownloaded', 'libraryFilterUnread']}
-              disabled={!prefs.ready}
-              settings={p}
-              onChange={(patch) => void prefs.save(patch)}
-            />
-            {distinctLibrarySources.length > 0 ? (
-              <div style={{ gridColumn: '1 / -1' }}>
-                <small className="muted">{t('站点筛选')}</small>
-                <div className="multi-pill-group">
-                  {distinctLibrarySources.map((src) => {
-                    const active = sourceFilter.includes(src);
-                    return (
-                      <button
-                        key={src}
-                        type="button"
-                        className={`chip ${active ? 'active' : ''}`}
-                        aria-pressed={active}
-                        onClick={() =>
-                          void prefs.save({
-                            libraryFilterSources: active ? sourceFilter.filter((s) => s !== src) : [...sourceFilter, src],
-                          })
-                        }
-                      >
-                        {sourceNames[src] ?? src}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
+      {!emptyShelf && !emptyHistory && view !== 'recent' && (
+        <div className="history-toolbar">
+          <div className="history-primary-filters">
+            <label>
+              {t(historyMode ? '搜索' : '查找收藏')}
+              <input value={filter} onChange={(event) => navigate(url({ q: event.target.value, page: '' }))} />
+            </label>
+            {historyMode && <label>
+              {t('内容范围')}
+              <select value={historyCategories ?? 'all'} onChange={(event) => navigate(url({
+                categories: event.target.value === 'all' ? '' : event.target.value, source: '', page: '',
+              }))}>
+                <option value="all">{t('全部')}</option>
+                {historyCategories !== undefined && !domainOrder.some(key => key === historyCategories) &&
+                  <option value={historyCategories}>{historyCategories.split(',').map(key => t(categoryLabels[key] ?? key)).join(' / ') || t('没有结果')}</option>}
+                {domainOrder.map(key => <option key={key} value={key}>{t(categoryLabels[key] ?? key)}</option>)}
+              </select>
+            </label>}
+            {historyMode && <label>
+              {t('筛选站点')}
+              <select value={historySource} onChange={(event) => navigate(url({ source: event.target.value, page: '' }))}>
+                <option value="">{t('全部站点')}</option>
+                {[...new Set([historySource, ...(data?.history ?? []).map((entry) => entry.source)].filter(Boolean))].sort().map((source) =>
+                  <option key={source} value={source}>{sourceNames[source] ?? source}</option>)}
+              </select>
+            </label>}
+            <label>
+              {t('排序')}
+              <select
+                aria-label={t(historyMode ? '排序' : '收藏排序')}
+                value={sort}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (historyMode) navigate(url({ sort: value, page: '' }));
+                  else void prefs.save({ librarySort: value }).then(() => navigate(url({ sort: value, page: '' })));
+                }}
+              >
+                {!historyMode && <option value="added">{t('收藏时间')}</option>}
+                <option value="read">{t('阅读时间')}</option>
+                {!historyMode && <option value="updated">{t('最近更新')}</option>}
+                <option value="title">{t('标题')}</option>
+              </select>
+            </label>
+            <label>
+              {t('视图')}
+              <select
+                aria-label={t(historyMode ? '历史视图' : '收藏视图')}
+                value={display}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  void prefs
+                    .save({ [historyMode ? 'historyDisplay' : 'libraryDisplay']: value })
+                    .then(() => navigate(url({ display: value })));
+                }}
+              >
+                <option value="grid">{t('网格')}</option>
+                <option value="list">{t('列表')}</option>
+              </select>
+            </label>
           </div>
-        </details>}
-      </div>
+          {!historyMode && <details className="history-advanced">
+            <summary>{t('筛选与显示')}</summary>
+            <div className="history-advanced-fields">
+              <PreferenceFields
+                keys={['librarySortAsc', 'libraryFilterKind', 'libraryFilterDownloaded', 'libraryFilterUnread']}
+                disabled={!prefs.ready}
+                settings={p}
+                onChange={(patch) => void prefs.save(patch)}
+              />
+              {distinctLibrarySources.length > 0 ? (
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <small className="muted">{t('站点筛选')}</small>
+                  <div className="multi-pill-group">
+                    {distinctLibrarySources.map((src) => {
+                      const active = sourceFilter.includes(src);
+                      return (
+                        <button
+                          key={src}
+                          type="button"
+                          className={`chip ${active ? 'active' : ''}`}
+                          aria-pressed={active}
+                          onClick={() =>
+                            void prefs.save({
+                              libraryFilterSources: active ? sourceFilter.filter((s) => s !== src) : [...sourceFilter, src],
+                            })
+                          }
+                        >
+                          {sourceNames[src] ?? src}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </details>}
+        </div>
+      )}
 
-      {!historyMode && view !== 'recent' ? (
+      {!emptyShelf && !historyMode && view !== 'recent' ? (
         <div className="filter-row">
           <button
             type="button"
@@ -518,6 +599,11 @@ export function LibraryPage({
                 );
               })}
             </ul>
+          ) : data?.history.length || filter || historySource || historyCategories ? (
+            <div className="action-row">
+              <strong>{t('没有结果')}</strong>
+              <button className="chip" onClick={() => navigate('/history')}>{t('清除筛选')}</button>
+            </div>
           ) : (
             <EmptyState title={t('暂无历史')} detail={t('浏览过的作品会显示在这里。')} />
           )
@@ -580,17 +666,22 @@ export function LibraryPage({
                 ))}
               </ul>
             ) : null}
-            {!rows.length ? (
-              <EmptyState
-                title={category ? t('此分类暂无作品') : t('暂无收藏')}
-                detail={t('可在作品详情中收藏或编辑分类。')}
-              />
-            ) : null}
+            {!emptyShelf && !rows.length && (
+              <div className="action-row">
+                <strong>{category ? t('此分类暂无作品') : t('没有结果')}</strong>
+                <button className="chip" disabled={!prefs.ready} onClick={async () => {
+                  navigate(url({ category: '', q: '', page: '' }));
+                  if (sourceFilter.length || p.libraryFilterKind !== 'all' || p.libraryFilterDownloaded || p.libraryFilterUnread) {
+                    await prefs.save({ libraryFilterKind: 'all', libraryFilterDownloaded: false, libraryFilterUnread: false, libraryFilterSources: [] });
+                  }
+                }}>{t('清除筛选')}</button>
+              </div>
+            )}
           </>
         )}
       </StateView>
 
-      {view !== 'recent' ? (
+      {view !== 'recent' && total > 0 ? (
         <nav className="action-row" aria-label={t('收藏分页')}>
           <span>
             {total}

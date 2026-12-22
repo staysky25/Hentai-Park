@@ -13,7 +13,7 @@ pub trait BundledScripts: Send + Sync {
 }
 pub(super) static CONTRACT: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(park_domain::PUBLIC_CONTRACT).expect("public contract"));
-fn api() -> u64 {
+pub(super) fn api() -> u64 {
     CONTRACT["sourceProtocol"]["apiVersion"].as_u64().unwrap()
 }
 pub(super) fn base() -> &'static str {
@@ -76,7 +76,8 @@ pub struct PluginOffer {
 impl PluginOffer {
     pub fn description(&self) -> String {
         match &self.preview {
-            Some(p)=>json!({"manifest":p.manifest,"existing":p.existing,"url":p.url,"sha256":p.sha256,"origin":self.origin}).to_string(),
+            Some(p)=>json!({"manifest":p.manifest,"existing":p.existing,"url":p.url,"sha256":p.sha256,"origin":self.origin,
+                "resetPrivateState":p.resets_private_state(&self.origin)}).to_string(),
             None=>json!({"existing":self.removed,"withdrawn":true,"personal":self.origin=="url"}).to_string()
         }
     }
@@ -104,10 +105,20 @@ fn valid_entry(row: &Value, channel: &str) -> bool {
     {
         return false;
     }
-    row["name"].as_str().is_some_and(|s| !s.trim().is_empty())
+    let versions_valid = row["name"].as_str().is_some_and(|s| !s.trim().is_empty())
         && ["version", "minAppVersion"]
             .iter()
             .all(|k| row[k].as_str().is_some_and(|s| release(s).is_ok()))
+        && row.get("maxAppVersion").is_none_or(|value| {
+            value.is_null() || {
+                value.as_str().is_some_and(|max| {
+                    release(max).is_ok()
+                        && release(max).unwrap()
+                            > release(row["minAppVersion"].as_str().unwrap()).unwrap()
+                })
+            }
+        });
+    versions_valid
         && row["apiVersion"].as_u64().is_some_and(|v| v > 0)
         && row["sha256"]
             .as_str()
@@ -197,10 +208,12 @@ impl SourceService {
     }
     pub fn plugin_description(&self, key: String, request: Arc<Request>) -> Result<String> {
         let manifest = self.catalog.management_manifest(&key, budget(&request))?;
-        Ok(
-            serde_json::json!({"name":manifest["name"], "category":manifest["category"]})
-                .to_string(),
-        )
+        Ok(serde_json::json!({
+            "name": manifest["name"],
+            "category": manifest["category"],
+            "description": manifest["description"]
+        })
+        .to_string())
     }
     pub fn clear_site_cookies(
         &self,
@@ -326,7 +339,9 @@ impl SourceService {
                 "name":row["name"].as_str().or(row["key"].as_str()).unwrap_or(path),
                 "repositoryUrl":address, "url":url.as_str(), "sha256":row["sha256"],
                 "key":row["key"], "version":row["version"], "apiVersion":row["apiVersion"],
-                "minAppVersion":row["minAppVersion"]
+                "minAppVersion":row["minAppVersion"], "maxAppVersion":row["maxAppVersion"],
+                "category":row["category"].as_str(), "type":row["type"].as_str(),
+                "description":row["description"].as_str()
             }));
         }
         Ok(result)
@@ -357,6 +372,7 @@ impl SourceService {
         let p = self
             .catalog
             .preview(bytes, String::new(), None, api(), &app, budget(&request))?;
+        p.validate_origin("url")?;
         Ok(Arc::new(PluginOffer {
             preview: Some(p),
             removed: None,
@@ -399,14 +415,8 @@ impl SourceService {
         if expected_key.is_some_and(|key| p.manifest["key"] != key) {
             return Err(SourceFailure::Unsupported);
         }
-        if let Some(old) = p.existing.as_ref().filter(|_| repository_url.is_some()) {
-            if park_storage::plugins::is_official(old)
-                || release(value(old, "version")?)? > release(value(&p.manifest, "version")?)?
-            {
-                return Err(SourceFailure::Unsupported);
-            }
-        }
         p.repository_url = repository_url;
+        p.validate_origin("url")?;
         Ok(Arc::new(PluginOffer {
             preview: Some(p),
             removed: None,
@@ -452,6 +462,9 @@ impl SourceService {
                 }
                 if !valid_entry(row, channel) {
                     incomplete = true;
+                    continue;
+                }
+                if !self.catalog.is_compatible(row) {
                     continue;
                 }
                 let mut row = row.clone();
@@ -516,10 +529,13 @@ impl SourceService {
                 self.direct_update(old, &app, &request)
             };
             match result {
-                Ok(Some(entry)) => items.push(Arc::new(PluginChange {
-                    old: old.clone(),
-                    entry: Some(entry),
-                })),
+                Ok(Some(entry)) if self.catalog.is_compatible(&entry) => {
+                    items.push(Arc::new(PluginChange {
+                        old: old.clone(),
+                        entry: Some(entry),
+                    }))
+                }
+                Ok(Some(_)) => (),
                 Ok(None) => (),
                 Err(SourceFailure::Cancelled) => return Err(SourceFailure::Cancelled),
                 Err(_) => incomplete = true,
@@ -562,13 +578,20 @@ impl SourceService {
             budget(&request),
         )?;
         if p.existing.as_ref() != Some(&change.old)
-            || ["key", "version", "apiVersion", "minAppVersion"]
-                .iter()
-                .any(|k| !entry[k].is_null() && p.manifest[k] != entry[k])
+            || [
+                "key",
+                "version",
+                "apiVersion",
+                "minAppVersion",
+                "maxAppVersion",
+            ]
+            .iter()
+            .any(|k| !entry[k].is_null() && p.manifest[k] != entry[k])
         {
             return Err(SourceFailure::Unsupported);
         }
         p.repository_url = change.old["repositoryUrl"].as_str().map(str::to_owned);
+        p.validate_origin(if official { "official" } else { "url" })?;
         Ok(Arc::new(PluginOffer {
             preview: Some(p),
             removed: None,
@@ -625,6 +648,7 @@ impl SourceService {
         if !official {
             preview.repository_url = old["repositoryUrl"].as_str().map(str::to_owned);
         }
+        preview.validate_origin(origin)?;
         Ok(Arc::new(PluginOffer {
             preview: Some(preview),
             removed: None,

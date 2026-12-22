@@ -105,6 +105,7 @@ import SwiftUI
 }
 
 @MainActor struct HistorySiteInteractions: View {
+    @StateObject private var prompt = SitePrompt()
     let work: LibraryWork
     let session: ProgressSession
     let library: SourceLibrary
@@ -143,7 +144,9 @@ import SwiftUI
                             .task(id: reload) {
                                 folderError = false
                                 do {
-                                    let response = try await session.siteFavoriteFolders(library, site: target)
+                                    let response = try await prompt.perform {
+                                        try await session.siteFavoriteFolders(library, site: target, confirmation: $0)
+                                    }
                                     try Task.checkCancellation()
                                     folders = response
                                     folderError = response.isEmpty
@@ -168,6 +171,7 @@ import SwiftUI
             Button(tr("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
         }.padding().disabled(busy).interactiveDismissDisabled(busy)
         .task(id: reload) { await perform(nil) }
+        .siteConfirmation(prompt, tr: tr)
         .onReceive(NotificationCenter.default.publisher(for: .parkSiteAccountChanged)) { event in
             if event.object as? String == work.source { dismiss() }
         }
@@ -247,6 +251,7 @@ import SwiftUI
 }
 
 @MainActor private struct SiteFavoritesSheet: View {
+    @StateObject private var prompt = SitePrompt()
     let session: ProgressSession
     let library: SourceLibrary
     let site: InstalledSite
@@ -284,12 +289,14 @@ import SwiftUI
                 }.pickerStyle(.menu).disabled(folders.isEmpty)
                 ForEach(items) { item in
                     Button { selected = item } label: {
-                        RemoteText(original: item.title, dictionary: nil, session: session, library: library,
-                                   locale: locale, page: translationPage)
-                    }
+                        ParkResultPreview(session: session, site: site, item: item, tr: tr) {
+                            RemoteText(original: item.title, dictionary: nil, session: session, library: library,
+                                       locale: locale, page: translationPage)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
                 }
                 if loading {
-                    ProgressView()
+                    if !items.isEmpty { ProgressView().frame(maxWidth: .infinity) }
                 } else if let error {
                     Text(tr(error))
                     if error == "登录后可使用原站收藏" {
@@ -299,7 +306,7 @@ import SwiftUI
                 } else if next {
                     Button(tr("加载更多")) { request(append: true) }
                 } else if items.isEmpty { Text(tr("暂无内容")) }
-            }
+            }.parkPageLoading(loading && items.isEmpty)
         }
         .onChange(of: folder) { _ in
             clearPage()
@@ -322,6 +329,7 @@ import SwiftUI
             request()
         }
         .task(id: revision) { await load() }
+        .siteConfirmation(prompt, tr: tr)
     }
 
     private func clearPage() {
@@ -345,7 +353,9 @@ import SwiftUI
         defer { if epoch == revision { loading = false } }
         do {
             if !append {
-                let result = try await session.siteFavoriteFolders(library, site: site)
+                let result = try await prompt.perform {
+                    try await session.siteFavoriteFolders(library, site: site, confirmation: $0)
+                }
                 guard epoch == revision, !Task.isCancelled else { return }
                 folders = result
                 if let current, !result.contains(where: { $0.id == current }) {
@@ -353,8 +363,11 @@ import SwiftUI
                     return
                 }
             }
-            let result = try await session.siteFavorites(library, site: site, folder: current,
-                                                        page: number, cursor: append ? cursor : nil)
+            let nextCursor = append ? cursor : nil
+            let result = try await prompt.perform {
+                try await session.siteFavorites(library, site: site, folder: current,
+                                                page: number, cursor: nextCursor, confirmation: $0)
+            }
             guard epoch == revision, !Task.isCancelled else { return }
             var merged = append ? items : []
             var seen = Set(merged.map(\.id))
@@ -395,6 +408,8 @@ enum HistoryVisible {
     let tr: (String) -> String
     let resume: (LibraryWork, String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.sizeCategory) private var textSize
+    @Environment(\.colorScheme) private var scheme
     @State private var works = [LibraryWork]()
     @State private var positions = [LibraryWorkID: HistoryPosition]()
     @State private var scope: Scope
@@ -466,21 +481,18 @@ enum HistoryVisible {
                                   locale: locale, incognito: incognito, tr: tr, back: { target = nil })
             } else {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Button(tr("返回")) { if selecting { clearSelection() } else { dismiss() } }.keyboardShortcut(.cancelAction)
-                        Text(tr("浏览历史")).font(.headline)
-                        Spacer()
+                    ParkSubpageHeader(title: tr("浏览历史"), backLabel: tr("返回"), back: { if selecting { clearSelection() } else { dismiss() } }) {
                         if selecting {
                             let ids = Set(visible.map(\.libraryID))
                             let complete = HistoryVisible.all(ids, selected: selected)
                             Button(tr(complete ? "取消全选" : "全选")) {
                                 selected = HistoryVisible.toggleAll(ids, selected: selected)
-                            }.disabled(ids.isEmpty)
-                            Button(tr("取消选择"), action: clearSelection)
+                            }.buttonStyle(ParkGlassPillButtonStyle()).disabled(ids.isEmpty)
                             Button(tr("删除"), role: .destructive) { propose(scoped.filter { selected.contains($0.libraryID) }) }
+                                .buttonStyle(ParkGlassPillButtonStyle())
                                 .disabled(selected.isEmpty)
                         } else {
-                            Menu(tr("更多")) {
+                            Menu {
                                 Button(tr("批量选择")) { selecting = true }
                                 Button(tr(grid ? "切换为列表" : "切换为网格")) {
                                     busy = true
@@ -491,38 +503,51 @@ enum HistoryVisible {
                                     }
                                 }
                                 Button(tr("清空历史"), role: .destructive) { propose(scoped) }.disabled(scoped.isEmpty)
+                            } label: {
+                                Image(systemName: "ellipsis")
                             }
+                            .buttonStyle(ParkCircleGlassButtonStyle())
                         }
                     }
-                    Picker(tr("内容范围"), selection: $scope) {
-                        Text(tr("全部")).tag(Scope.all)
-                        ForEach(appleCategoryOptions.filter { option in
-                            scope == .domain(option.id) || works.contains { domain($0) == option.id }
-                        }) { option in
-                            Text(tr(option.label)).tag(Scope.domain(option.id))
-                        }
-                    }.pickerStyle(.menu).onChange(of: scope) { _ in source = nil; clearSelection() }
-                    Picker(tr("站点"), selection: $source) {
-                        Text(tr("全部")).tag(String?.none)
-                        ForEach(Array(Set(domainWorks.map(\.source))).sorted(), id: \.self) { key in
-                            Text(key).tag(Optional(key))
-                        }
-                    }.pickerStyle(.menu).onChange(of: source) { _ in clearSelection() }
-                    TextField(tr("搜索历史"), text: $query).textFieldStyle(.roundedBorder)
+                    .padding(.horizontal, -16)
+                    ParkSearchCapsule(text: $query, placeholder: tr("搜索历史")) {}
                         .onChange(of: query) { _ in clearSelection() }
-                    if failed { Button(tr("操作失败，请重试")) { revision += 1 } }
-                    if loading { ProgressView() }
-                    else if visible.isEmpty { Text(tr("没有匹配的记录")).foregroundColor(.secondary); Spacer() }
+                    HStack(spacing: 10) {
+                        Picker(tr("内容范围"), selection: $scope) {
+                            Text(tr("全部域")).tag(Scope.all)
+                            ForEach(appleCategoryOptions.filter { option in
+                                scope == .domain(option.id) || works.contains { domain($0) == option.id }
+                            }) { option in
+                                Text(tr(option.label)).tag(Scope.domain(option.id))
+                            }
+                        }.pickerStyle(.menu).onChange(of: scope) { _ in source = nil; clearSelection() }
+                        Picker(tr("站点"), selection: $source) {
+                            Text(tr("全部站点")).tag(String?.none)
+                            ForEach(Array(Set(domainWorks.map(\.source))).sorted(), id: \.self) { key in
+                                Text(key).tag(Optional(key))
+                            }
+                        }.pickerStyle(.menu).onChange(of: source) { _ in clearSelection() }
+                        Spacer()
+                    }
+                    if failed { Button(tr("操作失败，请重试")) { revision += 1 }.buttonStyle(ParkGlassPillButtonStyle()) }
+                    if loading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    else if visible.isEmpty {
+                        ParkEmptyStateView(icon: "clock", title: tr("没有匹配的记录"))
+                        Spacer()
+                    }
                     else if grid {
                         ScrollView {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), alignment: .leading)], alignment: .leading, spacing: 14) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: textSize.isAccessibilityCategory ? 220 : 140), alignment: .topLeading)], alignment: .leading, spacing: 14) {
                                 ForEach(visible, id: \.libraryID) { work in row(work) }
                             }
                         }
                     } else {
                         List(visible, id: \.libraryID) { work in row(work) }
+                            .parkPageSurface()
                     }
-                }.padding()
+                }
+                .padding()
+                .parkPageSurface()
             }
         }
         #if os(macOS)
@@ -564,20 +589,44 @@ enum HistoryVisible {
 
     private func row(_ work: LibraryWork) -> some View {
         let chapter = ProgressSession.historyResumeChapter(work, positions[work.libraryID])
-        return HStack {
+        let aspect: CGFloat = (work.media == "video" && work.contentDomain != "shortvideo" && work.contentDomain != "aiDrama")
+            ? ParkAspect.landscape : ParkAspect.portrait
+        return HStack(spacing: 10) {
             Button {
                 if selecting { mark(work) }
                 else if (grid || work.source == "tavern-session"), let chapter { resume(work, chapter) }
                 else { target = work }
             } label: {
-              HStack {
-                if selecting { Image(systemName: selected.contains(work.libraryID) ? "checkmark.circle.fill" : "circle") }
-                VStack(alignment: .leading) {
-                    Text(work.title)
-                    Text(work.source).font(.caption).foregroundColor(.secondary)
+                if grid {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ZStack(alignment: .topLeading) {
+                            DownloadArtwork(session: session, work: work, allowRemote: true, aspect: aspect)
+                            if selecting {
+                                ParkCoverSelection(selected: selected.contains(work.libraryID))
+                                    .padding(6)
+                            }
+                        }
+                        Text(work.title).font(.subheadline.weight(.medium)).lineLimit(textSize.isAccessibilityCategory ? nil : 2).foregroundStyle(.primary)
+                        Text(work.source).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                } else {
+                    HStack(spacing: 12) {
+                        if selecting {
+                            Image(systemName: selected.contains(work.libraryID) ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(selected.contains(work.libraryID) ? ParkPalette.defaultAccent(scheme) : .secondary)
+                        }
+                        DownloadArtwork(session: session, work: work, allowRemote: true, aspect: aspect)
+                            .frame(width: aspect > 1 ? 88 : 54)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(work.title).font(.subheadline.weight(.medium)).lineLimit(textSize.isAccessibilityCategory ? nil : 2).foregroundStyle(.primary)
+                            Text(work.source).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .contentShape(Rectangle())
                 }
-                Spacer()
-              }.contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(work.title))
